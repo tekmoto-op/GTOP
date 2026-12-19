@@ -64,8 +64,9 @@ const CFG = {
   frameBudgetMs: 4,                             // max ms per frame spent building sector geometry
   maxFetch: 3,
   resolutionScale: parseFloat(params.get('res')) || 1,
-  player: { height: 1.0, radius: 0.3, walk: 3, run: 8, explorerMul: 4, gravity: 22, jump: 6.2, stepUp: 0.6 },
-  camera: { radius: 4.5, minRadius: 1.5, maxRadius: 30, beta: 1.15 },
+  player: { scale: 1.3, radius: 0.4, walk: 3.5, run: 9, explorerMul: 4, gravity: 22, jump: 6.6, stepUp: 0.6 },
+  camera: { radius: 5.5, minRadius: 2, maxRadius: 30, beta: 1.15, sensitivity: 0.0016, targetHeight: 0.95 },
+  minimap: { span: 300 },   // metres shown across the corner minimap
   floorHeight: 3.2, bayWidth: 4,
 };
 const CELL = 5;                 // raster cell (m), must match the generator
@@ -651,6 +652,7 @@ class Player {
     this.vy = 0; this.grounded = false; this.yaw = 0; this.speed = 0; this.phase = 0;
     this.explorer = false;
     this.root = new BABYLON.TransformNode('player', scene);
+    this.root.scaling.setAll(CFG.player.scale);
     this.parts = this._buildModel(scene, mats);
   }
   // Provisional low-poly character made only of boxes. Replace by a .glb later (see assets/personajes).
@@ -731,17 +733,27 @@ class CameraRig {
     this.cam.lowerRadiusLimit = C.minRadius; this.cam.upperRadiusLimit = C.maxRadius;
     this.cam.lowerBetaLimit = 0.25; this.cam.upperBetaLimit = 1.5;
     this.cam.minZ = 0.3; this.cam.maxZ = CFG.fogEnd + 60;
-    this.cam.wheelPrecision = 12; this.cam.angularSensibilityX = 400; this.cam.angularSensibilityY = 400;
+    // No inertia: the camera stops the moment the mouse stops. Rotation is handled only by our own
+    // handler below (Babylon's pointer/keyboard inputs are removed so they cannot add a second,
+    // sliding rotation on top of it). Only the wheel zoom input is kept.
+    this.cam.inertia = 0;
     this.cam.panningSensibility = 0;
+    this.cam.inputs.removeByType('ArcRotateCameraPointersInput');
+    this.cam.inputs.removeByType('ArcRotateCameraKeyboardMoveInput');
+    this.cam.wheelDeltaPercentage = 0.01;
     this.cam.attachControl(canvas, true);
+    const rotate = (dx, dy) => {
+      const lim = 90;                                   // ignore spikes (pointer lock can emit jumps)
+      dx = clamp(dx, -lim, lim); dy = clamp(dy, -lim, lim);
+      this.cam.alpha -= dx * C.sensitivity;
+      this.cam.beta = clamp(this.cam.beta - dy * C.sensitivity, 0.25, 1.5);
+    };
     canvas.addEventListener('click', () => { if (document.pointerLockElement !== canvas && canvas.requestPointerLock) canvas.requestPointerLock(); });
-    document.addEventListener('mousemove', (e) => {
-      if (document.pointerLockElement !== canvas) return;
-      this.cam.alpha -= e.movementX * 0.0035;
-      this.cam.beta = clamp(this.cam.beta - e.movementY * 0.0035, 0.25, 1.5);
+    window.addEventListener('mousemove', (e) => {
+      if (document.pointerLockElement === canvas || (e.buttons & 1)) rotate(e.movementX, e.movementY);
     });
   }
-  follow(p) { this.target.set(p.x, p.y + 0.7, p.z); }
+  follow(p) { this.target.set(p.x, p.y + CFG.camera.targetHeight, p.z); }
 }
 
 /* ---------- 9. UI ---------- */
@@ -750,7 +762,7 @@ class UI {
     this.world = world;
     this.hud = document.getElementById('hud'); this.district = document.getElementById('district');
     this.mm = document.getElementById('minimap'); this.mmCtx = this.mm.getContext('2d');
-    this.showDebug = true; this.acc = 0; this.base = null;
+    this.showDebug = true; this.acc = 0; this.base = null; this.mapAcc = 0;
   }
   setMinimap(mm) {
     const S = mm.size, off = document.createElement('canvas'); off.width = off.height = S;
@@ -767,7 +779,7 @@ class UI {
   update(dt, engine, player, mgr, camAlpha, drawCalls) {
     this.acc += dt;
     this.district.textContent = this.world.districtName(player.pos.x, player.pos.z);
-    this._drawMap(player, camAlpha);
+    this._drawMap(player, camAlpha, dt);
     if (this.acc < 0.25) return; this.acc = 0;
     if (!this.showDebug) return;
     const c = mgr.counts(), st = mgr.stats;
@@ -781,14 +793,70 @@ class UI {
       'construccion: media ' + (st.built ? (st.buildMs / st.built).toFixed(0) : 0) + ' ms/sector, paso max ' + st.maxStepMs.toFixed(1) + ' ms\n' +
       'JS heap ' + mem;
   }
-  _drawMap(player, camAlpha) {
+  _drawMap(player, camAlpha, dt) {
     if (!this.base) return;
-    const g = this.mmCtx, S = this.mm.width;
-    g.imageSmoothingEnabled = false; g.drawImage(this.base, 0, 0, S, S);
-    const k = S / this.world.size, px = player.pos.x * k, pz = player.pos.z * k, a = Math.atan2(-Math.sin(camAlpha), -Math.cos(camAlpha));
+    const big = this.mm.classList.contains('big');
+    this.mapAcc += dt;
+    if (!big && this.mapAcc < 0.04 && !this.wasBig === !big) return;   // local map redraws at ~25 Hz
+    this.mapAcc = 0; this.wasBig = big;
+    const g = this.mmCtx, S = this.mm.width, a = Math.atan2(-Math.sin(camAlpha), -Math.cos(camAlpha));
+    let px, pz;
+    if (big) {            // whole city (unchanged behaviour)
+      g.imageSmoothingEnabled = false; g.drawImage(this.base, 0, 0, S, S);
+      const k = S / this.world.size; px = player.pos.x * k; pz = player.pos.z * k;
+    } else {              // detailed view centred on the player, north up
+      this._drawLocal(g, S, player.pos.x, player.pos.z);
+      px = S / 2; pz = S / 2;
+    }
     g.save(); g.translate(px, pz); g.rotate(a + Math.PI / 2);
     g.fillStyle = '#ff3b30'; g.strokeStyle = '#fff'; g.lineWidth = 1.5;
-    g.beginPath(); g.moveTo(0, -6); g.lineTo(4.5, 5); g.lineTo(-4.5, 5); g.closePath(); g.fill(); g.stroke(); g.restore();
+    g.beginPath(); g.moveTo(0, -7); g.lineTo(5.5, 6); g.lineTo(-5.5, 6); g.closePath(); g.fill(); g.stroke(); g.restore();
+  }
+  // Draws the loaded sector data (ground, roads, bridges, buildings) around (cx,cz) on the minimap canvas.
+  _drawLocal(g, S, cx, cz) {
+    const span = CFG.minimap.span, k = S / span, half = span / 2;
+    const x0 = cx - half, z0 = cz - half, x1 = cx + half, z1 = cz + half;
+    const X = (x) => (x - x0) * k, Z = (z) => (z - z0) * k;
+    const surf = this.world.config.surface;
+    if (!this.landCol) { this.landCol = {}; for (const t in surf) this.landCol[t] = surf[t].color; }
+    g.fillStyle = '#1d3f5c'; g.fillRect(0, 0, S, S);
+    const si0 = Math.floor(x0 / SECTOR), si1 = Math.floor(x1 / SECTOR), sj0 = Math.floor(z0 / SECTOR), sj1 = Math.floor(z1 / SECTOR);
+    const secs = [];
+    for (let j = sj0; j <= sj1; j++) for (let i = si0; i <= si1; i++) { const rt = this.world.get(i, j); if (rt && rt.data) secs.push(rt.data); }
+    // ground
+    g.globalAlpha = 0.75;
+    for (const d of secs) for (const [t, c, r, w, h] of d.g) {
+      if (t === 3) continue;
+      const ax = d.x0 + c * CELL, az = d.z0 + r * CELL, bx = ax + w * CELL, bz = az + h * CELL;
+      if (bx < x0 || ax > x1 || bz < z0 || az > z1) continue;
+      g.fillStyle = t === 4 ? '#7d8288' : t === 6 ? '#6d7176' : this.landCol[t] || '#555';
+      g.fillRect(X(ax), Z(az), (bx - ax) * k + 0.5, (bz - az) * k + 0.5);
+    }
+    g.globalAlpha = 1;
+    // buildings
+    g.fillStyle = '#4a525b';
+    for (const d of secs) for (const b of d.b) {
+      if (b[0] < x0 - 60 || b[0] > x1 + 60 || b[1] < z0 - 60 || b[1] > z1 + 60) continue;
+      g.fillRect(X(b[0] - b[2] / 2), Z(b[1] - b[3] / 2), b[2] * k, b[3] * k);
+    }
+    // roads
+    g.strokeStyle = '#cfd3d7'; g.lineCap = 'butt';
+    for (const d of secs) {
+      for (const e of d.r) {
+        if (Math.max(e[0], e[2]) < x0 - 20 || Math.min(e[0], e[2]) > x1 + 20 || Math.max(e[1], e[3]) < z0 - 20 || Math.min(e[1], e[3]) > z1 + 20) continue;
+        g.lineWidth = Math.max(1.5, e[4] * k * 0.8);
+        g.beginPath(); g.moveTo(X(e[0]), Z(e[1])); g.lineTo(X(e[2]), Z(e[3])); g.stroke();
+      }
+      g.fillStyle = '#cfd3d7';
+      for (const n of d.n) { if (n[0] < x0 - 20 || n[0] > x1 + 20 || n[1] < z0 - 20 || n[1] > z1 + 20) continue; const w = Math.max(1.5, n[2] * k * 0.8); g.fillRect(X(n[0]) - w / 2, Z(n[1]) - w / 2, w, w); }
+    }
+    // bridges
+    g.strokeStyle = '#e0b060';
+    for (const d of secs) for (const s of d.br) {
+      if (Math.max(s[0], s[2]) < x0 || Math.min(s[0], s[2]) > x1 || Math.max(s[1], s[3]) < z0 || Math.min(s[1], s[3]) > z1) continue;
+      g.lineWidth = Math.max(2, s[6] * k * 0.8);
+      g.beginPath(); g.moveTo(X(s[0]), Z(s[1])); g.lineTo(X(s[2]), Z(s[3])); g.stroke();
+    }
   }
 }
 
