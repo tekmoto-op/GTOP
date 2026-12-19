@@ -20,11 +20,16 @@
   #pause.open { display: flex; }
   #pausePanel { width: min(520px, 92vw); max-height: 94vh; overflow: auto; background: #16222e; border: 1px solid #2d4254;
                 border-radius: 12px; padding: 22px 26px; box-shadow: 0 10px 40px rgba(0,0,0,.5); }
-  #pausePanel h2 { margin: 0 0 14px; letter-spacing: 4px; font-size: 22px; }
+  #pausePanel h2 { margin: 0 0 6px; letter-spacing: 6px; font-size: 24px; text-align: center; padding-left: 6px; }
+  #pausePanel .sub { margin: 0 0 4px; text-align: center; font-size: 13px; color: #8fb3cf; }
   #pausePanel h3 { margin: 18px 0 8px; font-size: 13px; letter-spacing: 1px; text-transform: uppercase; color: #8fb3cf; }
-  .keys { display: grid; grid-template-columns: auto 1fr; gap: 6px 14px; font-size: 14px; margin: 0; }
-  .keys dt { font-family: ui-monospace, Consolas, monospace; background: #243646; border-radius: 4px; padding: 1px 8px; justify-self: start; white-space: nowrap; }
-  .keys dd { margin: 0; align-self: center; color: #d6e2ec; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 10px; }
+  .card { background: #243646; border: 1px solid #34506a; border-radius: 8px; padding: 14px 6px; text-align: center; cursor: default;
+          font: 600 14px ui-monospace, Consolas, monospace; color: #fff; transition: background .12s, transform .12s, border-color .12s; outline: none; user-select: none; }
+  .card:hover, .card:focus-visible { background: #2f5271; border-color: #4fa3d9; transform: translateY(-2px); }
+  #tip { position: fixed; z-index: 9; max-width: 260px; padding: 8px 12px; border-radius: 8px; background: #0b141c; color: #e8f1f8; border: 1px solid #4fa3d9;
+         font: 13px/1.35 system-ui, sans-serif; text-align: center; pointer-events: none; opacity: 0; transition: opacity .1s; box-shadow: 0 6px 18px rgba(0,0,0,.5); }
+  #tip.show { opacity: 1; }
   .sens { display: flex; align-items: center; gap: 12px; font-size: 14px; }
   .sens input { flex: 1; accent-color: #4fa3d9; }
   .sens output { width: 2.2em; text-align: right; font-family: ui-monospace, Consolas, monospace; }
@@ -55,17 +60,19 @@
   <div id="pausePanel" role="dialog" aria-label="Menú de pausa">
     <h2>PAUSA</h2>
     <h3>Controles</h3>
-    <dl class="keys">
-      <dt>W A S D</dt><dd>Mover (también flechas)</dd>
-      <dt>Shift</dt><dd>Correr</dd>
-      <dt>Espacio</dt><dd>Saltar</dd>
-      <dt>Ratón</dt><dd>Girar la cámara (clic en el juego para capturar el ratón)</dd>
-      <dt>Rueda</dt><dd>Acercar / alejar la cámara</dd>
-      <dt>T</dt><dd>Modo explorador x4 (recorrer el mapa rápido)</dd>
-      <dt>M</dt><dd>Mapa completo</dd>
-      <dt>F</dt><dd>Mostrar / ocultar datos de rendimiento</dd>
-      <dt>Esc</dt><dd>Pausa</dd>
-    </dl>
+    <p class="sub">Pasa el ratón sobre un control para ver qué hace</p>
+    <div class="cards">
+      <div class="card" tabindex="0" data-tip="Mover (también flechas)">W A S D</div>
+      <div class="card" tabindex="0" data-tip="Correr">Shift</div>
+      <div class="card" tabindex="0" data-tip="Saltar">Espacio</div>
+      <div class="card" tabindex="0" data-tip="Girar la cámara (clic en el juego para capturar el ratón)">Ratón</div>
+      <div class="card" tabindex="0" data-tip="Acercar / alejar la cámara">Rueda</div>
+      <div class="card" tabindex="0" data-tip="Modo explorador x4 (recorrer el mapa rápido)">T</div>
+      <div class="card" tabindex="0" data-tip="Mapa completo">M</div>
+      <div class="card" tabindex="0" data-tip="Mostrar / ocultar datos de rendimiento">F</div>
+      <div class="card" tabindex="0" data-tip="Pausa">Esc</div>
+    </div>
+    <div id="tip" role="tooltip"></div>
     <h3>Sensibilidad de la cámara</h3>
     <label class="sens"><span>Baja</span><input id="sens" type="range" min="1" max="10" step="0.5" value="4"><span>Alta</span><output id="sensOut">4</output></label>
     <button id="resume" type="button">Continuar</button>
@@ -1260,6 +1267,21 @@ class PauseMenu {
     this.slider.value = v; this._apply(v);
     this.slider.addEventListener('input', () => { const val = parseFloat(this.slider.value); this._apply(val); try { localStorage.setItem('gtop.sens', String(val)); } catch (e) { /* ignore */ } });
     document.getElementById('resume').addEventListener('click', () => this.close(true));
+    // control cards: hover / keyboard focus shows what each control does
+    const tip = document.getElementById('tip');
+    const show = (card) => {
+      tip.textContent = card.dataset.tip; tip.classList.add('show');
+      const r = card.getBoundingClientRect(), tw = tip.offsetWidth, th = tip.offsetHeight;
+      const x = clamp(r.left + r.width / 2 - tw / 2, 8, window.innerWidth - tw - 8);
+      const y = r.top - th - 10 < 8 ? r.bottom + 10 : r.top - th - 10;     // below the card if there is no room above
+      tip.style.left = x + 'px'; tip.style.top = y + 'px';
+    };
+    const hide = () => tip.classList.remove('show');
+    for (const card of document.querySelectorAll('.card')) {
+      card.addEventListener('mouseenter', () => show(card)); card.addEventListener('mouseleave', hide);
+      card.addEventListener('focus', () => show(card)); card.addEventListener('blur', hide);
+    }
+    this.hideTip = hide;
     // Esc while the mouse is captured: the browser releases the pointer itself (and usually swallows the key),
     // so the pointer-lock change is what opens the menu.
     document.addEventListener('pointerlockchange', () => { if (document.pointerLockElement !== canvas && !this.paused) this.open(); });
@@ -1276,6 +1298,7 @@ class PauseMenu {
   _apply(v) { CFG.camera.sensitivity = v * CFG.camera.sensitivityStep; this.out.textContent = String(v); }
   open() { this.paused = true; this.openedAt = performance.now(); this.el.classList.add('open'); }
   close(relock) {
+    this.hideTip();
     this.paused = false; this.el.classList.remove('open');
     if (relock && this.canvas.requestPointerLock) {
       // Browsers may refuse to re-capture right after Esc; the game still resumes and a click on it captures again.
