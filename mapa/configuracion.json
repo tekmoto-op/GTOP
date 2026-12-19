@@ -1,0 +1,354 @@
+{
+ "name": "GTOP",
+ "version": 1,
+ "seed": 20261216,
+ "worldSize": 6000,
+ "sectorSize": 500,
+ "sectorsPerSide": 12,
+ "cellSize": 5,
+ "spawn": {
+  "x": 2350,
+  "y": 0.5,
+  "z": 1050
+ },
+ "colors": {
+  "sky": "#9fc4e0",
+  "water": "#2f6f9a",
+  "road": "#3a3d42",
+  "ground": "#6b7f5a"
+ },
+ "surface": {
+  "1": {
+   "name": "ground",
+   "h": 0,
+   "color": "#6b7f5a"
+  },
+  "2": {
+   "name": "sand",
+   "h": 0,
+   "color": "#d9c9a0"
+  },
+  "3": {
+   "name": "road",
+   "h": 0.1,
+   "color": "#3a3d42"
+  },
+  "4": {
+   "name": "sidewalk",
+   "h": 0.25,
+   "color": "#a7a9a8"
+  },
+  "5": {
+   "name": "grass",
+   "h": 0.12,
+   "color": "#5d9a4a"
+  },
+  "6": {
+   "name": "concrete",
+   "h": 0.2,
+   "color": "#8c8f92"
+  },
+  "7": {
+   "name": "tarmac",
+   "h": 0.1,
+   "color": "#3d4146"
+  }
+ },
+ "palette": [
+  "#d9d2c3",
+  "#c8b8a0",
+  "#a9b4bf",
+  "#8e9aa6",
+  "#e2ddd0",
+  "#b5523e",
+  "#9c6b4f",
+  "#7e8f9e",
+  "#d4a24f",
+  "#5d7a8c",
+  "#6f8f72",
+  "#c9c4b8",
+  "#4f5d6b",
+  "#e8c9a0",
+  "#a8564a",
+  "#8a8f94",
+  "#d8d8d4",
+  "#3f6f8f",
+  "#b0b6a8",
+  "#c46b3a",
+  "#2f6c8f",
+  "#4e8b5a",
+  "#b83a3a",
+  "#e0e0e0"
+ ],
+ "districts": [
+  {
+   "name": "Aeropuerto Cierzo",
+   "kind": "aeropuerto",
+   "shape": {
+    "t": "rect",
+    "x0": 4600,
+    "z0": 3300,
+    "x1": 5800,
+    "z1": 3700
+   }
+  },
+  {
+   "name": "Parque Meridiano",
+   "kind": "parque",
+   "shape": {
+    "t": "ell",
+    "cx": 1500,
+    "cz": 1050,
+    "rx": 330,
+    "rz": 240
+   }
+  },
+  {
+   "name": "Cobalto Centro",
+   "kind": "centro",
+   "shape": {
+    "t": "circ",
+    "cx": 2300,
+    "cz": 1050,
+    "r": 560
+   }
+  },
+  {
+   "name": "Muelle Norte",
+   "kind": "puerto",
+   "shape": {
+    "t": "rect",
+    "x0": 300,
+    "z0": 400,
+    "x1": 1250,
+    "z1": 700
+   }
+  },
+  {
+   "name": "Mercado Alto",
+   "kind": "comercial",
+   "shape": {
+    "t": "circ",
+    "cx": 3100,
+    "cz": 1100,
+    "r": 620
+   }
+  },
+  {
+   "name": "Plaza Ámbar",
+   "kind": "parque",
+   "shape": {
+    "t": "circ",
+    "cx": 4800,
+    "cz": 1300,
+    "r": 200
+   }
+  },
+  {
+   "name": "Ámbar Este",
+   "kind": "suburbio",
+   "shape": {
+    "t": "rect",
+    "x0": 5050,
+    "z0": 500,
+    "x1": 5600,
+    "z1": 2000
+   }
+  },
+  {
+   "name": "Dársena Vieja",
+   "kind": "industrial",
+   "shape": {
+    "t": "circ",
+    "cx": 3000,
+    "cz": 2150,
+    "r": 330
+   }
+  },
+  {
+   "name": "Barrio Nuevo",
+   "kind": "centro",
+   "shape": {
+    "t": "circ",
+    "cx": 3300,
+    "cz": 3300,
+    "r": 450
+   }
+  },
+  {
+   "name": "Polígono Sur",
+   "kind": "industrial",
+   "shape": {
+    "t": "rect",
+    "x0": 2300,
+    "z0": 4300,
+    "x1": 3300,
+    "z1": 5200
+   }
+  },
+  {
+   "name": "Puerto Sur",
+   "kind": "puerto",
+   "shape": {
+    "t": "rect",
+    "x0": 3300,
+    "z0": 4850,
+    "x1": 4400,
+    "z1": 5250
+   }
+  },
+  {
+   "name": "Parque del Valle",
+   "kind": "parque",
+   "shape": {
+    "t": "ell",
+    "cx": 4100,
+    "cz": 4300,
+    "rx": 360,
+    "rz": 260
+   }
+  },
+  {
+   "name": "Villas del Este",
+   "kind": "suburbio",
+   "shape": {
+    "t": "rect",
+    "x0": 4700,
+    "z0": 3800,
+    "x1": 5800,
+    "z1": 5300
+   }
+  },
+  {
+   "name": "Colina del Faro",
+   "kind": "parque",
+   "shape": {
+    "t": "circ",
+    "cx": 1300,
+    "cz": 3950,
+    "r": 200
+   }
+  },
+  {
+   "name": "Lomas del Faro",
+   "kind": "suburbio",
+   "shape": {
+    "t": "rect",
+    "x0": 700,
+    "z0": 4450,
+    "x1": 2100,
+    "z1": 5100
+   }
+  },
+  {
+   "name": "Parque Roca",
+   "kind": "parque",
+   "shape": {
+    "t": "circ",
+    "cx": 700,
+    "cz": 5300,
+    "r": 380
+   }
+  }
+ ],
+ "islands": [
+  {
+   "id": "cobalto",
+   "name": "Barrio Alto",
+   "cx": 2000,
+   "cz": 1100,
+   "rx": 1700,
+   "rz": 700
+  },
+  {
+   "id": "ambar",
+   "name": "Ámbar Residencial",
+   "cx": 4800,
+   "cz": 1300,
+   "rx": 650,
+   "rz": 600
+  },
+  {
+   "id": "darsena",
+   "name": "Dársena",
+   "cx": 3000,
+   "cz": 2150,
+   "rx": 250,
+   "rz": 200
+  },
+  {
+   "id": "gran",
+   "name": "Gran Sur",
+   "cx": 3900,
+   "cz": 3800,
+   "rx": 1700,
+   "rz": 1300
+  },
+  {
+   "id": "faro",
+   "name": "Faro Residencial",
+   "cx": 1400,
+   "cz": 4200,
+   "rx": 600,
+   "rz": 800
+  },
+  {
+   "id": "roca",
+   "name": "Roca",
+   "cx": 700,
+   "cz": 5300,
+   "rx": 320,
+   "rz": 260
+  }
+ ],
+ "bridges": [
+  {
+   "name": "Puente de la Dársena",
+   "axis": "z",
+   "line": 2950,
+   "from": 1550,
+   "to": 2150,
+   "width": 20
+  },
+  {
+   "name": "Puente del Canal",
+   "axis": "z",
+   "line": 3050,
+   "from": 2250,
+   "to": 2850,
+   "width": 20
+  },
+  {
+   "name": "Puente Cobalto-Ámbar",
+   "axis": "x",
+   "line": 1250,
+   "from": 3650,
+   "to": 4350,
+   "width": 30
+  },
+  {
+   "name": "Gran Puente del Este",
+   "axis": "z",
+   "line": 4350,
+   "from": 1650,
+   "to": 2650,
+   "width": 30
+  },
+  {
+   "name": "Puente del Faro",
+   "axis": "x",
+   "line": 4250,
+   "from": 1950,
+   "to": 2450,
+   "width": 20
+  },
+  {
+   "name": "Puente de la Roca",
+   "axis": "z",
+   "line": 950,
+   "from": 4550,
+   "to": 5350,
+   "width": 20
+  }
+ ]
+}
