@@ -11,6 +11,8 @@
          background: rgba(0,0,0,.45); padding: 6px 8px; border-radius: 6px; pointer-events: none; white-space: pre; }
   #district { position: fixed; right: 12px; top: 10px; color: #fff; font: 600 18px system-ui, sans-serif;
               text-shadow: 0 1px 4px rgba(0,0,0,.8); pointer-events: none; }
+  #msg { position: fixed; left: 50%; top: 38%; transform: translateX(-50%); color: #fff; font: 700 34px system-ui, sans-serif;
+         letter-spacing: 3px; text-shadow: 0 2px 8px rgba(0,0,0,.85); pointer-events: none; opacity: 0; transition: opacity .4s; }
   #hint { position: fixed; right: 12px; bottom: 8px; color: rgba(255,255,255,.75); font: 12px system-ui, sans-serif;
           text-shadow: 0 1px 3px rgba(0,0,0,.8); pointer-events: none; }
   #pause { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; z-index: 8;
@@ -40,12 +42,14 @@
   #error { color: #ffb4b4; max-width: 560px; margin-top: 14px; font-size: 14px; }
 </style>
 <script src="https://cdn.jsdelivr.net/npm/babylonjs@7.30.0/babylon.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/babylonjs-loaders@7.30.0/babylonjs.loaders.min.js"></script>
 </head>
 <body>
 <canvas id="renderCanvas" tabindex="0"></canvas>
 <div id="district"></div>
 <div id="hud"></div>
 <canvas id="minimap" width="240" height="240"></canvas>
+<div id="msg"></div>
 <div id="hint">Esc · pausa</div>
 <div id="pause">
   <div id="pausePanel" role="dialog" aria-label="Menú de pausa">
@@ -92,16 +96,18 @@
 /* ---------- 0. Configuration ---------- */
 const params = new URLSearchParams(location.search);
 const QUALITY = params.get('q') === 'high' ? 'high' : 'normal';
+const DEBUG = params.get('debug') === '1';
 const CFG = {
   mapPath: './mapa/',
+  assetPath: './assets/',
   buildRadius: QUALITY === 'high' ? 2 : 1,     // sectors built around the player (Chebyshev)
   fogStart: QUALITY === 'high' ? 450 : 180,
   fogEnd: QUALITY === 'high' ? 950 : 470,       // must stay below the nearest unbuilt sector
   frameBudgetMs: 4,                             // max ms per frame spent building sector geometry
   maxFetch: 3,
   resolutionScale: parseFloat(params.get('res')) || 1,
-  player: { scale: 1.3, radius: 0.4, walk: 3.5, run: 9, explorerMul: 4, gravity: 22, jump: 6.6, stepUp: 0.6 },
-  camera: { radius: 5.5, minRadius: 2, maxRadius: 30, beta: 1.15, sensitivity: 0.0016, sensitivityStep: 0.0004, targetHeight: 0.95 },   // sensitivity = slider value (1..10) x sensitivityStep
+  player: { height: 1.5, modelYaw: 0, radius: 0.4, walk: 3.5, run: 9, explorerMul: 4, gravity: 22, jump: 6.6, stepUp: 0.6, fallRagdollTime: 1.0 },
+  camera: { radius: 5.5, minRadius: 2, maxRadius: 30, beta: 1.15, sensitivity: 0.0016, sensitivityStep: 0.0004, targetHeight: 1.05 },   // sensitivity = slider value (1..10) x sensitivityStep
   minimap: { span: 300 },   // metres shown across the corner minimap
   floorHeight: 3.2, bayWidth: 4,
 };
@@ -111,6 +117,7 @@ const ROOF_COLORS = ['#8a4b3a', '#6b4a3a', '#4b5560', '#7a3f3f', '#5a4a40'];
 const STYLE_TEX = { 0: 0, 1: 0, 2: 1, 3: 2, 4: 3, 5: 3, 6: 4, 7: 3 };
 
 /* ---------- 1. Utilities ---------- */
+function showMessage(text) { const el = document.getElementById('msg'); el.textContent = text; el.style.opacity = text ? 1 : 0; }
 const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
 function mulberry32(a) {
   return function () {
@@ -680,22 +687,250 @@ class SectorManager {
   }
 }
 
-/* ---------- 7. Player (provisional original character, ~1 m tall) ---------- */
+/* ---------- 7. Player: model, animation, ragdoll and controller ---------- */
+const V3 = BABYLON.Vector3, MAT = BABYLON.Matrix, QUAT = BABYLON.Quaternion;
+
+// Clips in the .glb are called "HumanArmature|HumanArmature|Man_Walk" etc.; they are renamed to short names.
+const ANIM_ALIASES = {
+  Man_Idle: 'idle', Man_Walk: 'walk', Man_Run: 'run', Man_Jump: 'jump', Man_RunningJump: 'runJump',
+  Man_Standing: 'standUp', Man_Death: 'death', Man_Punch: 'punch', Man_Clapping: 'clap', Man_Sitting: 'sit', Man_SwordSlash: 'swordSlash',
+};
+
+// One AnimationGroup per clip. Clips are cross-faded by blending weights (no popping when the state changes).
+class CharacterAnimator {
+  constructor(groups) {
+    this.groups = {}; this.w = {}; this.goal = {}; this.state = ''; this.hold = 0;
+    for (const g of groups) {
+      const key = ANIM_ALIASES[g.name.split('|').pop()];
+      g.stop();
+      if (!key) continue;
+      g.name = key; this.groups[key] = g; this.w[key] = 0; this.goal[key] = 0;
+    }
+  }
+  has(name) { return !!this.groups[name]; }
+  play(name, loop, speed, restart) {
+    const g = this.groups[name]; if (!g) return false;
+    if (this.state !== name || restart) {
+      this.state = name;
+      g.start(loop, speed, g.from, g.to, false);
+      g.setWeightForAllAnimatables(0.0001);
+      for (const k in this.goal) this.goal[k] = k === name ? 1 : 0;
+    }
+    g.speedRatio = speed;
+    return true;
+  }
+  update(dt) {
+    const k = 1 - Math.exp(-dt / 0.06);                       // ~0.15 s cross-fade
+    let sum = 0;
+    for (const key in this.groups) { this.w[key] += (this.goal[key] - this.w[key]) * k; sum += this.w[key]; }
+    for (const key in this.groups) {
+      const g = this.groups[key];
+      if (this.goal[key] === 0 && this.w[key] < 0.01) { this.w[key] = 0; if (g.isStarted) g.stop(); }
+      else if (g.isStarted && sum > 1e-6) g.setWeightForAllAnimatables(this.w[key] / sum);
+    }
+  }
+  stopAll() { for (const key in this.groups) { this.groups[key].stop(); this.w[key] = 0; this.goal[key] = 0; } this.state = ''; }
+}
+
+/* Ragdoll: a small Verlet physics body (16 points joined by distance constraints) that collides with the
+ * ground and buildings. Every frame the points drive the bones of the skinned model, so no physics library
+ * is needed. Only used in special situations (long fall, vehicle hit, death). */
+const RAG_POINTS = {
+  hips: 'Hips', chest: 'Torso', head: 'Head', headTop: 'Head_end',
+  shL: 'UpperArm.L', shR: 'UpperArm.R', elL: 'LowerArm.L', elR: 'LowerArm.R', haL: 'Palm.L', haR: 'Palm.R',
+  hipL: 'UpperLeg.L', hipR: 'UpperLeg.R', knL: 'LowerLeg.L', knR: 'LowerLeg.R', anL: 'LowerLeg.L_end', anR: 'LowerLeg.R_end',
+};
+const RAG_LINKS = [
+  ['hips', 'chest'], ['chest', 'head'], ['head', 'headTop'], ['chest', 'shL'], ['chest', 'shR'], ['shL', 'shR'],
+  ['shL', 'elL'], ['elL', 'haL'], ['shR', 'elR'], ['elR', 'haR'], ['hips', 'hipL'], ['hips', 'hipR'], ['hipL', 'hipR'],
+  ['hipL', 'knL'], ['knL', 'anL'], ['hipR', 'knR'], ['knR', 'anR'],
+  // braces that keep the torso from collapsing
+  ['chest', 'hipL'], ['chest', 'hipR'], ['hips', 'shL'], ['hips', 'shR'], ['head', 'shL'], ['head', 'shR'], ['shL', 'hipR'], ['shR', 'hipL'], ['hips', 'head'],
+];
+// Bones driven by the points: either a direction (a -> b) or a frame (up axis + side axis).
+const RAG_DRIVEN = {
+  'Hips': { up: ['hips', 'chest'], side: ['hipL', 'hipR'] },
+  'Torso': { up: ['chest', 'head'], side: ['shL', 'shR'] },
+  'Head': { up: ['head', 'headTop'], side: ['shL', 'shR'] },
+  'UpperArm.L': { a: 'shL', b: 'elL' }, 'LowerArm.L': { a: 'elL', b: 'haL' },
+  'UpperArm.R': { a: 'shR', b: 'elR' }, 'LowerArm.R': { a: 'elR', b: 'haR' },
+  'UpperLeg.L': { a: 'hipL', b: 'knL' }, 'LowerLeg.L': { a: 'knL', b: 'anL' },
+  'UpperLeg.R': { a: 'hipR', b: 'knR' }, 'LowerLeg.R': { a: 'knR', b: 'anR' },
+};
+
+const _sub = (a, b) => new V3(a.x - b.x, a.y - b.y, a.z - b.z);
+function worldRot(node) { const q = new QUAT(), m = new MAT(); node.getWorldMatrix().decompose(new V3(), q, new V3()); q.toRotationMatrix(m); return m; }
+function localRot(node) { const q = node.rotationQuaternion || QUAT.FromEulerVector(node.rotation), m = new MAT(); q.toRotationMatrix(m); return m; }
+// rotation matrix (row-vector convention) that turns direction d0 into d1
+function dirDelta(d0, d1) {
+  const axis = V3.Cross(d0, d1), s = axis.length(), c = V3.Dot(d0, d1);
+  if (s < 1e-6) {
+    if (c > 0) return MAT.Identity();
+    const perp = Math.abs(d0.x) < 0.9 ? new V3(1, 0, 0) : new V3(0, 1, 0);
+    return MAT.RotationAxis(V3.Cross(d0, perp).normalize(), Math.PI);
+  }
+  axis.scaleInPlace(1 / s);
+  const ang = Math.atan2(s, c);
+  let m = MAT.RotationAxis(axis, ang);
+  if (V3.Dot(V3.TransformNormal(d0, m), d1) < 0.999) m = MAT.RotationAxis(axis, -ang);
+  return m;
+}
+function frameMat(up, side) {
+  const y = up.normalizeToNew(), x = side.subtract(y.scale(V3.Dot(side, y))).normalize(), z = V3.Cross(x, y);
+  return MAT.FromValues(x.x, x.y, x.z, 0, y.x, y.y, y.z, 0, z.x, z.y, z.z, 0, 0, 0, 0, 1);
+}
+
+class Ragdoll {
+  constructor(nodes, world, height) {
+    this.nodes = nodes; this.world = world; this.active = false;
+    this.k = height / 1.75;                         // size factor relative to an adult
+    this.radius = 0.07 * this.k;
+  }
+  _refresh(node) { node.computeWorldMatrix(true); for (const c of node.getChildren((n) => n instanceof BABYLON.TransformNode, true)) this._refresh(c); }
+  begin(vel) {
+    const N = this.nodes, H = 1 / 60;
+    this._refresh(N['HumanArmature']);
+    // The glTF loader puts a mirrored root above the skeleton. All bone rotations are therefore computed in the
+    // skeleton's own space ("A" space, no mirroring); only the physics runs in world space.
+    this.armParent = N['HumanArmature'].parent;
+    this.MW = this.armParent ? this.armParent.getWorldMatrix().clone() : MAT.Identity();
+    this.MWinv = this.MW.clone().invert();
+    this.toA = (v) => V3.TransformCoordinates(v, this.MWinv);
+    this.fromA = (v) => V3.TransformCoordinates(v, this.MW);
+    this.P = {};
+    for (const key in RAG_POINTS) {
+      const p = N[RAG_POINTS[key]].getAbsolutePosition();
+      this.P[key] = { x: p.x, y: p.y, z: p.z, px: p.x - vel.x * H, py: p.y - vel.y * H, pz: p.z - vel.z * H };
+    }
+    this.links = RAG_LINKS.map(([a, b]) => { const A = this.P[a], B = this.P[b]; return [A, B, Math.hypot(B.x - A.x, B.y - A.y, B.z - A.z)]; });
+    const vecA = (k) => this.toA(new V3(this.P[k].x, this.P[k].y, this.P[k].z));
+    this.vecA = vecA;
+    this.rest = { Rw: {}, d0: {}, B0t: {}, localR: {}, parentRw: {} };
+    this.saved = []; this.kids = {};
+    const armRot = (node) => (node.parent && node.parent !== this.armParent) ? localRot(node).multiply(armRot(node.parent)) : localRot(node);
+    this.armRot = armRot;
+    const save = (node) => {
+      this.saved.push({ node, pos: node.position.clone(), rot: (node.rotationQuaternion || QUAT.FromEulerVector(node.rotation)).clone() });
+      if (!node.rotationQuaternion) node.rotationQuaternion = QUAT.FromEulerVector(node.rotation);
+    };
+    const collect = (node) => {
+      save(node);
+      this.rest.localR[node.name] = localRot(node);
+      const ks = node.getChildren((n) => n instanceof BABYLON.TransformNode && !(n instanceof BABYLON.AbstractMesh), true);
+      this.kids[node.name] = ks; for (const c of ks) collect(c);
+    };
+    collect(N['Hips']);
+    this.rest.parentRw['Hips'] = armRot(N['Hips'].parent);
+    // the legs are siblings of the hips (both hang from "Body"), so they are separate roots
+    for (const nm of ['UpperLeg.L', 'UpperLeg.R']) { collect(N[nm]); this.rest.parentRw[nm] = armRot(N[nm].parent); }
+    for (const name in RAG_DRIVEN) {
+      const sp = RAG_DRIVEN[name]; this.rest.Rw[name] = armRot(N[name]);
+      if (sp.up) this.rest.B0t[name] = MAT.Transpose(frameMat(_sub(vecA(sp.up[1]), vecA(sp.up[0])), _sub(vecA(sp.side[1]), vecA(sp.side[0]))));
+      else this.rest.d0[name] = _sub(vecA(sp.b), vecA(sp.a)).normalize();
+    }
+    this.feet = ['L', 'R'].map((sd) => {
+      const foot = N['Foot.' + sd]; if (!foot) return null;
+      save(foot);
+      return { sd, node: foot, Rw: armRot(foot), parentRw: armRot(foot.parent), off: _sub(this.toA(foot.getAbsolutePosition()), vecA('kn' + sd)) };
+    }).filter(Boolean);
+    // "Bone" and "Body" carry the root motion in the animations and also deform the mesh: they travel with the hips
+    this.carriers = ['Bone', 'Body'].map((nm) => { const n = N[nm]; if (!n) return null; save(n); return { node: n, p0: n.getAbsolutePosition().clone() }; }).filter(Boolean);
+    this.hips0 = new V3(this.P.hips.x, this.P.hips.y, this.P.hips.z);
+    this.acc = 0; this.time = 0; this.calm = 0; this.active = true;
+  }
+  floorAt(x, z, y) {
+    const t = this.world.surfaceType(x, z);
+    if (t === -1) return y;                                   // sector not loaded: hold still
+    const g = this.world.groundAt(x, z, y + 0.5);
+    return isNaN(g) ? -1.6 : g;                                // open water / void: sink below the sea surface
+  }
+  impulse(vx, vy, vz) { const H = 1 / 60; for (const k in this.P) { const p = this.P[k]; p.px -= vx * H; p.py -= vy * H; p.pz -= vz * H; } }
+  _step(h) {
+    const G = -20 * h * h, damp = 0.995, r = this.radius;
+    for (const k in this.P) {
+      const p = this.P[k], vx = (p.x - p.px) * damp, vy = (p.y - p.py) * damp, vz = (p.z - p.pz) * damp;
+      p.px = p.x; p.py = p.y; p.pz = p.z; p.x += vx; p.y += vy + G; p.z += vz;
+    }
+    for (let it = 0; it < 8; it++) {
+      for (const [A, B, rest] of this.links) {
+        const dx = B.x - A.x, dy = B.y - A.y, dz = B.z - A.z, d = Math.hypot(dx, dy, dz) || 1e-6, f = (d - rest) / d * 0.5;
+        A.x += dx * f; A.y += dy * f; A.z += dz * f; B.x -= dx * f; B.y -= dy * f; B.z -= dz * f;
+      }
+    }
+    for (const k in this.P) {
+      const p = this.P[k], bx = p.x, bz = p.z;
+      this.world.pushOutOfBuildings(p, r);
+      p.px += p.x - bx; p.pz += p.z - bz;
+      const fl = this.floorAt(p.x, p.z, p.y) + r;
+      if (p.y < fl) { p.y = fl; p.py = p.y; p.px = p.x - (p.x - p.px) * 0.55; p.pz = p.z - (p.z - p.pz) * 0.55; }   // friction, no bounce
+    }
+  }
+  update(dt) {
+    this.time += dt; this.acc = Math.min(this.acc + dt, 3 / 60);
+    while (this.acc >= 1 / 60) { this._step(1 / 60); this.acc -= 1 / 60; }
+    let v = 0, n = 0; for (const k in this.P) { const p = this.P[k]; v += Math.hypot(p.x - p.px, p.y - p.py, p.z - p.pz) * 60; n++; }
+    this.calm = (v / n) < 0.35 ? this.calm + dt : 0;
+    this._drive();
+  }
+  _drive() {
+    const N = this.nodes, P = this.P, delta = {};
+    const vec = this.vecA;
+    for (const c of this.carriers) {            // parent first: Bone, then Body
+      c.node.setAbsolutePosition(new V3(c.p0.x + P.hips.x - this.hips0.x, c.p0.y + P.hips.y - this.hips0.y, c.p0.z + P.hips.z - this.hips0.z));
+      c.node.computeWorldMatrix(true);
+    }
+    const walk = (node, parentRw) => {
+      const name = node.name, sp = RAG_DRIVEN[name]; let rw;
+      if (sp) {
+        const dm = sp.up
+          ? this.rest.B0t[name].multiply(frameMat(_sub(vec(sp.up[1]), vec(sp.up[0])), _sub(vec(sp.side[1]), vec(sp.side[0]))))
+          : dirDelta(this.rest.d0[name], _sub(vec(sp.b), vec(sp.a)).normalize());
+        delta[name] = dm;
+        rw = this.rest.Rw[name].multiply(dm);
+        node.rotationQuaternion = QUAT.FromRotationMatrix(rw.multiply(MAT.Transpose(parentRw)));
+        const root = name === 'Hips' ? P.hips : name === 'UpperLeg.L' ? P.hipL : name === 'UpperLeg.R' ? P.hipR : null;
+        if (root) node.setAbsolutePosition(new V3(root.x, root.y, root.z));
+      } else rw = this.rest.localR[name].multiply(parentRw);
+      for (const c of this.kids[name]) walk(c, rw);
+    };
+    walk(N['Hips'], this.rest.parentRw['Hips']);
+    walk(N['UpperLeg.L'], this.rest.parentRw['UpperLeg.L']);
+    walk(N['UpperLeg.R'], this.rest.parentRw['UpperLeg.R']);
+    // the feet hang from a control bone, so they follow the shin by hand
+    for (const f of this.feet) {
+      const dm = delta['LowerLeg.' + f.sd]; if (!dm) continue;
+      f.node.rotationQuaternion = QUAT.FromRotationMatrix(f.Rw.multiply(dm).multiply(MAT.Transpose(f.parentRw)));
+      const o = V3.TransformCoordinates(f.off, dm), kn = vec('kn' + f.sd);
+      f.node.setAbsolutePosition(this.fromA(new V3(kn.x + o.x, kn.y + o.y, kn.z + o.z)));
+    }
+  }
+  get hips() { return this.P.hips; }
+  end() {
+    for (const s of this.saved) { s.node.position.copyFrom(s.pos); s.node.rotationQuaternion.copyFrom(s.rot); }
+    this.active = false;
+  }
+}
+
 class Player {
   constructor(scene, world, mats, spawn) {
-    this.world = world;
-    this.pos = new BABYLON.Vector3(spawn.x, spawn.y, spawn.z);
-    this.vy = 0; this.grounded = false; this.yaw = 0; this.speed = 0; this.phase = 0;
-    this.explorer = false;
+    this.scene = scene; this.world = world;
+    this.pos = new V3(spawn.x, spawn.y, spawn.z);
+    this.vx = 0; this.vz = 0; this.vy = 0; this.grounded = false; this.yaw = 0; this.speed = 0; this.phase = 0;
+    this.explorer = false; this.mode = 'normal'; this.dead = false; this.reason = '';
+    this.fallTime = 0; this.respawnIn = 0; this.wasGrounded = false; this.loco = 'idle';
+    this.lastSafe = new V3(spawn.x, 0.5, spawn.z); this.safeTimer = 0;
     this.root = new BABYLON.TransformNode('player', scene);
-    this.root.scaling.setAll(CFG.player.scale);
+    this.boxRoot = new BABYLON.TransformNode('playerBoxes', scene); this.boxRoot.parent = this.root;
+    this.boxRoot.scaling.setAll(CFG.player.height);                 // the box model is built 1 m tall
     this.parts = this._buildModel(scene, mats);
+    this.anim = null; this.ragdoll = null; this.hasModel = false;
+    this.blob = this._buildBlob(scene);
   }
-  // Provisional low-poly character made only of boxes. Replace by a .glb later (see assets/personajes).
+  // Fallback character made only of boxes (used if the .glb cannot be loaded).
   _buildModel(scene, mats) {
     const mk = (name, w, h, d, color, joint) => {
       const g = new GeoBuf(); g.box(-w / 2, -h, -d / 2, w / 2, 0, d / 2, rgb(color), true);
-      const m = g.toMesh(name, scene, mats.flat, false); m.parent = this.root; m.position.set(joint[0], joint[1], joint[2]);
+      const m = g.toMesh(name, scene, mats.flat, false); m.parent = this.boxRoot; m.position.set(joint[0], joint[1], joint[2]);
       m.doNotSyncBoundingInfo = false; m.unfreezeWorldMatrix(); m.alwaysSelectAsActiveMesh = true; return m;
     };
     const P = {};
@@ -708,8 +943,91 @@ class Player {
     P.cap = mk('cap', 0.19, 0.06, 0.21, '#222831', [0, 0.99, 0.01]);
     return P;
   }
+  _buildBlob(scene) {     // soft round shadow under the feet (real shadows are off for performance)
+    const d = BABYLON.MeshBuilder.CreateDisc('blob', { radius: 0.5, tessellation: 20 }, scene);
+    d.rotation.x = Math.PI / 2;
+    const m = new BABYLON.StandardMaterial('blobMat', scene);
+    m.diffuseColor = m.specularColor = m.emissiveColor = BABYLON.Color3.Black();
+    m.alpha = 0.32; m.disableLighting = true; m.zOffset = -8; m.backFaceCulling = false;
+    d.material = m; d.isPickable = false; d.alphaIndex = 1; d.scaling.setAll(CFG.player.height * 0.6);
+    return d;
+  }
+  async loadModel(scene) {
+    if (!BABYLON.SceneLoader || !BABYLON.SceneLoader.ImportMeshAsync) throw new Error('glTF loader not available');
+    const res = await BABYLON.SceneLoader.ImportMeshAsync('', CFG.assetPath + 'personajes/', 'player.glb', scene);
+    const top = res.meshes[0], pivot = new BABYLON.TransformNode('playerModel', scene);
+    pivot.parent = this.root; top.parent = pivot;
+    // flat-colour standard materials, same look as the city
+    for (const m of res.meshes) {
+      if (!m.material) continue;
+      const src = m.material, sm = new BABYLON.StandardMaterial(src.name + '_std', scene);
+      sm.diffuseColor = src.albedoColor ? src.albedoColor.clone() : BABYLON.Color3.White();
+      sm.specularColor = BABYLON.Color3.Black(); sm.emissiveColor = new BABYLON.Color3(0.12, 0.12, 0.13);
+      sm.sideOrientation = src.sideOrientation; sm.backFaceCulling = src.backFaceCulling;
+      m.material = sm; m.alwaysSelectAsActiveMesh = true; m.isPickable = false; m.receiveShadows = false;
+    }
+    // size: scale so the model is CFG.player.height tall, feet on the ground (measured in the bind pose)
+    top.computeWorldMatrix(true);
+    const bb = top.getHierarchyBoundingVectors(true, (m) => !!m.getTotalVertices && m.getTotalVertices() > 0);
+    const s = CFG.player.height / (bb.max.y - bb.min.y);
+    pivot.scaling.setAll(s); pivot.position.y = -bb.min.y * s; pivot.rotation.y = CFG.player.modelYaw;
+    this.nodes = {}; for (const n of res.transformNodes) this.nodes[n.name] = n;
+    this.anim = new CharacterAnimator(res.animationGroups);
+    this.anim.play('idle', true, 1, true);
+    this.ragdoll = new Ragdoll(this.nodes, this.world, CFG.player.height);
+    this.boxRoot.dispose(false, true); this.parts = null; this.hasModel = true;
+    this.modelInfo = { height: +(bb.max.y - bb.min.y).toFixed(2), scale: +s.toFixed(4), clips: Object.keys(this.anim.groups) };
+  }
+
+  /* ---- special situations that trigger the ragdoll ---- */
+  hitByVehicle(dirX, dirZ, speed) {     // called by the vehicle system (phase 3) with the car's direction and speed
+    const l = Math.hypot(dirX, dirZ) || 1, v = Math.min(speed, 30);
+    this.startRagdoll('vehicle', (dirX / l) * v * 0.8, 3 + v * 0.12, (dirZ / l) * v * 0.8);
+  }
+  kill(reason) { if (this.dead) return; this.dead = true; this.respawnIn = 3.5; this.startRagdoll(reason || 'dead', 0, 0, 0); showMessage('Has muerto'); }
+  startRagdoll(reason, ix, iy, iz) {
+    if (this.mode === 'ragdoll') { if (this.ragdoll) this.ragdoll.impulse(ix, iy, iz); return; }
+    this.mode = 'ragdoll'; this.reason = reason; this.speed = 0;
+    if (!this.hasModel) { this.blob.setEnabled(false); return; }          // fallback model: no ragdoll, just wait
+    this.anim.stopAll();
+    this.ragdoll.begin({ x: this.vx + ix, y: this.vy + iy, z: this.vz + iz });
+    this.blob.setEnabled(false);
+  }
+  _updateRagdoll(dt) {
+    const R = this.ragdoll;
+    this.vx = this.vz = 0;
+    if (this.dead) {
+      this.respawnIn -= dt; if (R && R.active) R.update(dt);
+      if (R && R.active) this._followHips();
+      if (this.respawnIn <= 0) this.respawn();
+      return;
+    }
+    if (!R || !R.active) { this.getUp(); return; }
+    R.update(dt); this._followHips();
+    if (R.hips.y < -0.45 && this.world.groundAt(R.hips.x, R.hips.z, R.hips.y + 1) !== this.world.groundAt(R.hips.x, R.hips.z, R.hips.y + 1)) { this.kill('drown'); return; }
+    if ((R.time > 1.6 && R.calm > 0.5) || R.time > 6) this.getUp();
+  }
+  _followHips() { const h = this.ragdoll.hips; this.pos.set(h.x, Math.max(h.y - 0.7, -1.2), h.z); }
+  getUp() {
+    const R = this.ragdoll;
+    let x = this.pos.x, z = this.pos.z;
+    if (R && R.active) { x = R.hips.x; z = R.hips.z; R.end(); }
+    const g = this.world.groundAt(x, z, this.pos.y + 3);
+    this.pos.set(x, isNaN(g) ? this.pos.y : g, z); this.vy = 0; this.grounded = true; this.fallTime = 0;
+    this.mode = 'normal'; this.blob.setEnabled(true);
+    if (this.anim) { this.loco = 'idle'; if (this.anim.has('standUp')) { this.anim.play('standUp', false, 1, true); this.anim.hold = 0.8; } else this.anim.play('idle', true, 1, true); }
+  }
+  respawn() {
+    if (this.ragdoll && this.ragdoll.active) this.ragdoll.end();
+    this.pos.copyFrom(this.lastSafe); this.pos.y += 0.5; this.vy = 0; this.grounded = false; this.fallTime = 0;
+    this.dead = false; this.mode = 'normal'; this.blob.setEnabled(true); this.speed = 0;
+    if (this.anim) { this.loco = 'idle'; this.anim.play('idle', true, 1, true); }
+    showMessage('');
+  }
+
   update(dt, input, camAlpha) {
     const C = CFG.player, w = this.world;
+    if (this.mode === 'ragdoll') { this._updateRagdoll(dt); if (this.anim) this.anim.update(dt); return; }
     // movement direction relative to the camera
     const fx = -Math.cos(camAlpha), fz = -Math.sin(camAlpha), rx = fz, rz = -fx;
     let mx = fx * input.fwd + rx * input.right, mz = fz * input.fwd + rz * input.right;
@@ -719,16 +1037,17 @@ class Player {
     this.speed += (target - this.speed) * Math.min(1, dt * 12);
     if (ml > 0) { const ty = Math.atan2(mx, mz); let dy = ty - this.yaw; dy = Math.atan2(Math.sin(dy), Math.cos(dy)); this.yaw += dy * Math.min(1, dt * 14); }
     this.vx = mx * this.speed; this.vz = mz * this.speed;
-    // horizontal move in small sub-steps, axis by axis (sliding along walls)
+    // horizontal move in small sub-steps, axis by axis (sliding along walls). In the air the player may leave
+    // the ground area (jumping off a bridge or the shore).
     const dist = this.speed * dt, steps = Math.max(1, Math.ceil(dist / 0.4));
     const sdx = this.vx * dt / steps, sdz = this.vz * dt / steps;
     for (let s = 0; s < steps && ml > 0; s++) {
       let nx = this.pos.x + sdx;
       let g = w.groundAt(nx, this.pos.z, this.pos.y);
-      if (!isNaN(g) && g - this.pos.y <= C.stepUp) this.pos.x = nx;
+      if (!this.grounded ? w.surfaceType(nx, this.pos.z) !== -1 : (!isNaN(g) && g - this.pos.y <= C.stepUp)) this.pos.x = nx;
       let nz = this.pos.z + sdz;
       g = w.groundAt(this.pos.x, nz, this.pos.y);
-      if (!isNaN(g) && g - this.pos.y <= C.stepUp) this.pos.z = nz;
+      if (!this.grounded ? w.surfaceType(this.pos.x, nz) !== -1 : (!isNaN(g) && g - this.pos.y <= C.stepUp)) this.pos.z = nz;
       w.pushOutOfBuildings(this.pos, C.radius);
     }
     // vertical
@@ -740,15 +1059,27 @@ class Player {
     }
     if (!this.grounded) {
       this.vy -= C.gravity * dt; this.pos.y += this.vy * dt;
+      this.fallTime = this.vy < 0 ? this.fallTime + dt : 0;
       if (this.pos.y <= gy && this.vy <= 0) { this.pos.y = gy; this.vy = 0; this.grounded = true; }
-      if (this.pos.y < -30) { this.pos.y = 5; this.vy = 0; } // safety net (never expected on valid ground)
+      else if (isNaN(ground) && this.pos.y < -0.45) { this.kill('drown'); return; }          // fell into the sea
+      else if (this.fallTime > C.fallRagdollTime) { this.startRagdoll('fall', 0, 0, 0); return; }
+    } else {
+      this.fallTime = 0;
+      this.safeTimer -= dt;
+      if (this.safeTimer <= 0) { this.safeTimer = 0.5; this.lastSafe.set(this.pos.x, this.pos.y, this.pos.z); }
     }
     this._animate(dt);
   }
   _animate(dt) {
-    const P = this.parts;
     this.root.position.copyFrom(this.pos);
     this.root.rotation.y = this.yaw;
+    // blob shadow on the surface below
+    const gb = this.world.groundAt(this.pos.x, this.pos.z, this.pos.y + 0.6);
+    if (isNaN(gb)) this.blob.isVisible = false;
+    else { this.blob.isVisible = true; this.blob.position.set(this.pos.x, gb + 0.03, this.pos.z); }
+    if (this.anim) { this._animateModel(dt); return; }
+    // fallback box model
+    const P = this.parts; if (!P) return;
     const moving = this.speed > 0.3 && this.grounded;
     this.phase += this.speed * dt * 3.2;
     const amp = moving ? Math.min(0.9, 0.35 + this.speed * 0.08) : 0, s = Math.sin(this.phase) * amp;
@@ -756,6 +1087,27 @@ class Player {
     P.armL.rotation.x = -s * 0.8; P.armR.rotation.x = s * 0.8;
     if (!this.grounded) { P.armL.rotation.x = -2.4; P.armR.rotation.x = -2.4; P.legL.rotation.x = 0.4; P.legR.rotation.x = -0.4; }
     if (!moving && this.grounded) { P.legL.rotation.x = P.legR.rotation.x = P.armL.rotation.x = P.armR.rotation.x = 0; }
+  }
+  // Animation state machine: idle / walk / run on the ground, jump / runJump in the air.
+  _animateModel(dt) {
+    const A = this.anim, sp = this.speed;
+    if (A.hold > 0) A.hold -= dt;
+    if (!this.grounded) {
+      if (this.wasGrounded) {                                     // just left the ground
+        const name = sp > 5 && A.has('runJump') ? 'runJump' : 'jump';
+        A.play(name, false, 1.15, true); A.hold = 0;
+      }
+    } else if (A.hold <= 0) {
+      if (this.loco === 'idle' && sp > 0.6) this.loco = 'walk';
+      else if (this.loco !== 'idle' && sp < 0.3) this.loco = 'idle';
+      if (this.loco === 'walk' && sp > 6.5) this.loco = 'run';
+      else if (this.loco === 'run' && sp < 5.5) this.loco = 'walk';
+      if (this.loco === 'idle') A.play('idle', true, 1, false);
+      else if (this.loco === 'walk') A.play('walk', true, clamp(sp / 2.4, 0.8, 2.2), false);
+      else A.play('run', true, clamp(sp / 5.5, 0.9, 2.6), false);
+    }
+    this.wasGrounded = this.grounded;
+    A.update(dt);
   }
 }
 
@@ -980,6 +1332,8 @@ async function main() {
   // Player, camera, UI
   const spawn = { x: parseFloat(params.get('x')) || config.spawn.x, y: config.spawn.y, z: parseFloat(params.get('z')) || config.spawn.z };
   const player = new Player(scene, world, mats, spawn);
+  let modelDone = false;   // the loading screen waits for the character model (or its failure -> box fallback)
+  player.loadModel(scene).catch((e) => console.warn('Character model not loaded, using the box fallback:', e)).finally(() => { modelDone = true; });
   const rig = new CameraRig(scene, canvas);
   if (params.get('yaw')) rig.cam.alpha = parseFloat(params.get('yaw'));
   const ui = new UI(world); ui.setMinimap(mini);
@@ -994,6 +1348,10 @@ async function main() {
   window.addEventListener('keydown', (e) => {
     keys[e.code] = true;
     if (pause.paused) return;
+    if (DEBUG && !e.repeat && ready) {          // test keys, only with ?debug=1
+      if (e.code === 'KeyK') player.kill('kill');
+      if (e.code === 'KeyH') player.hitByVehicle(Math.sin(player.yaw) , Math.cos(player.yaw), 14);
+    }
     if (e.code === 'KeyT') player.explorer = !player.explorer;
     if (e.code === 'KeyM') ui.toggleMap();
     if (e.code === 'KeyF') ui.toggleDebug();
@@ -1014,7 +1372,7 @@ async function main() {
       const c = mgr.counts(), want = Math.max(1, countAround(world, player.pos.x, player.pos.z, CFG.buildRadius));
       const pct = Math.min(100, Math.round(100 * c.built / want));
       if (pct !== lastLoadPct) { lastLoadPct = pct; bar.style.width = pct + '%'; loadingText.textContent = 'Construyendo la ciudad… ' + c.built + '/' + want + ' sectores'; }
-      if (mgr.allBuiltAround(player.pos.x, player.pos.z, CFG.buildRadius) && world.surfaceType(player.pos.x, player.pos.z) > 0) {
+      if (modelDone && mgr.allBuiltAround(player.pos.x, player.pos.z, CFG.buildRadius) && world.surfaceType(player.pos.x, player.pos.z) > 0) {
         ready = true; document.getElementById('loading').style.display = 'none';
         player.pos.y = world.groundAt(player.pos.x, player.pos.z, 5) || 0.1;
       }
