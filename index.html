@@ -11,8 +11,24 @@
          background: rgba(0,0,0,.45); padding: 6px 8px; border-radius: 6px; pointer-events: none; white-space: pre; }
   #district { position: fixed; right: 12px; top: 10px; color: #fff; font: 600 18px system-ui, sans-serif;
               text-shadow: 0 1px 4px rgba(0,0,0,.8); pointer-events: none; }
-  #help { position: fixed; left: 50%; bottom: 8px; transform: translateX(-50%); color: #fff; font: 12px system-ui, sans-serif;
-          background: rgba(0,0,0,.45); padding: 5px 10px; border-radius: 6px; pointer-events: none; text-align: center; }
+  #hint { position: fixed; right: 12px; bottom: 8px; color: rgba(255,255,255,.75); font: 12px system-ui, sans-serif;
+          text-shadow: 0 1px 3px rgba(0,0,0,.8); pointer-events: none; }
+  #pause { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; z-index: 8;
+           background: rgba(10,20,30,.72); font-family: system-ui, sans-serif; color: #fff; }
+  #pause.open { display: flex; }
+  #pausePanel { width: min(520px, 92vw); max-height: 94vh; overflow: auto; background: #16222e; border: 1px solid #2d4254;
+                border-radius: 12px; padding: 22px 26px; box-shadow: 0 10px 40px rgba(0,0,0,.5); }
+  #pausePanel h2 { margin: 0 0 14px; letter-spacing: 4px; font-size: 22px; }
+  #pausePanel h3 { margin: 18px 0 8px; font-size: 13px; letter-spacing: 1px; text-transform: uppercase; color: #8fb3cf; }
+  .keys { display: grid; grid-template-columns: auto 1fr; gap: 6px 14px; font-size: 14px; margin: 0; }
+  .keys dt { font-family: ui-monospace, Consolas, monospace; background: #243646; border-radius: 4px; padding: 1px 8px; justify-self: start; white-space: nowrap; }
+  .keys dd { margin: 0; align-self: center; color: #d6e2ec; }
+  .sens { display: flex; align-items: center; gap: 12px; font-size: 14px; }
+  .sens input { flex: 1; accent-color: #4fa3d9; }
+  .sens output { width: 2.2em; text-align: right; font-family: ui-monospace, Consolas, monospace; }
+  #resume { margin-top: 22px; width: 100%; padding: 12px; font-size: 16px; font-weight: 600; color: #fff; background: #2b7fc0;
+            border: 0; border-radius: 8px; cursor: pointer; }
+  #resume:hover { background: #3590d6; }
   #minimap { position: fixed; left: 8px; bottom: 8px; width: 180px; height: 180px; border: 2px solid rgba(255,255,255,.7);
              border-radius: 6px; background: #1d3f5c; box-shadow: 0 2px 8px rgba(0,0,0,.5); pointer-events: none; }
   #minimap.big { left: 50%; bottom: 50%; transform: translate(-50%, 50%); width: min(88vmin, 640px); height: min(88vmin, 640px); }
@@ -30,7 +46,27 @@
 <div id="district"></div>
 <div id="hud"></div>
 <canvas id="minimap" width="240" height="240"></canvas>
-<div id="help">WASD mover · Shift correr · Espacio saltar · Ratón: girar cámara (clic = capturar) · Rueda: zoom · T explorador x4 · M mapa · F fotograma debug</div>
+<div id="hint">Esc · pausa</div>
+<div id="pause">
+  <div id="pausePanel" role="dialog" aria-label="Menú de pausa">
+    <h2>PAUSA</h2>
+    <h3>Controles</h3>
+    <dl class="keys">
+      <dt>W A S D</dt><dd>Mover (también flechas)</dd>
+      <dt>Shift</dt><dd>Correr</dd>
+      <dt>Espacio</dt><dd>Saltar</dd>
+      <dt>Ratón</dt><dd>Girar la cámara (clic en el juego para capturar el ratón)</dd>
+      <dt>Rueda</dt><dd>Acercar / alejar la cámara</dd>
+      <dt>T</dt><dd>Modo explorador x4 (recorrer el mapa rápido)</dd>
+      <dt>M</dt><dd>Mapa completo</dd>
+      <dt>F</dt><dd>Mostrar / ocultar datos de rendimiento</dd>
+      <dt>Esc</dt><dd>Pausa</dd>
+    </dl>
+    <h3>Sensibilidad de la cámara</h3>
+    <label class="sens"><span>Baja</span><input id="sens" type="range" min="1" max="10" step="0.5" value="4"><span>Alta</span><output id="sensOut">4</output></label>
+    <button id="resume" type="button">Continuar</button>
+  </div>
+</div>
 <div id="loading"><h1>GTOP</h1><div id="loadingText">Cargando…</div><div id="bar"><div></div></div><div id="error"></div></div>
 
 <script>
@@ -65,7 +101,7 @@ const CFG = {
   maxFetch: 3,
   resolutionScale: parseFloat(params.get('res')) || 1,
   player: { scale: 1.3, radius: 0.4, walk: 3.5, run: 9, explorerMul: 4, gravity: 22, jump: 6.6, stepUp: 0.6 },
-  camera: { radius: 5.5, minRadius: 2, maxRadius: 30, beta: 1.15, sensitivity: 0.0016, targetHeight: 0.95 },
+  camera: { radius: 5.5, minRadius: 2, maxRadius: 30, beta: 1.15, sensitivity: 0.0016, sensitivityStep: 0.0004, targetHeight: 0.95 },   // sensitivity = slider value (1..10) x sensitivityStep
   minimap: { span: 300 },   // metres shown across the corner minimap
   floorHeight: 3.2, bayWidth: 4,
 };
@@ -743,6 +779,7 @@ class CameraRig {
     this.cam.wheelDeltaPercentage = 0.01;
     this.cam.attachControl(canvas, true);
     const rotate = (dx, dy) => {
+      if (document.getElementById('pause').classList.contains('open')) return;
       const lim = 90;                                   // ignore spikes (pointer lock can emit jumps)
       dx = clamp(dx, -lim, lim); dy = clamp(dy, -lim, lim);
       this.cam.alpha -= dx * C.sensitivity;
@@ -860,6 +897,41 @@ class UI {
   }
 }
 
+/* ---------- 9b. Pause menu ---------- */
+class PauseMenu {
+  constructor(canvas) {
+    this.canvas = canvas; this.paused = false; this.openedAt = 0;
+    this.el = document.getElementById('pause');
+    this.slider = document.getElementById('sens'); this.out = document.getElementById('sensOut');
+    let v = 4;
+    try { const saved = parseFloat(localStorage.getItem('gtop.sens')); if (saved >= 1 && saved <= 10) v = saved; } catch (e) { /* storage may be blocked */ }
+    this.slider.value = v; this._apply(v);
+    this.slider.addEventListener('input', () => { const val = parseFloat(this.slider.value); this._apply(val); try { localStorage.setItem('gtop.sens', String(val)); } catch (e) { /* ignore */ } });
+    document.getElementById('resume').addEventListener('click', () => this.close(true));
+    // Esc while the mouse is captured: the browser releases the pointer itself (and usually swallows the key),
+    // so the pointer-lock change is what opens the menu.
+    document.addEventListener('pointerlockchange', () => { if (document.pointerLockElement !== canvas && !this.paused) this.open(); });
+    window.addEventListener('keydown', (e) => {
+      if (e.code !== 'Escape' || e.repeat) return;
+      if (document.pointerLockElement === canvas) {                       // normally the browser releases the pointer itself
+        setTimeout(() => { if (document.pointerLockElement === canvas) document.exitPointerLock(); }, 150);   // safety net
+        return;                                                           // pointerlockchange opens the menu
+      }
+      if (this.paused) this.close(false);
+      else if (performance.now() - this.openedAt > 400) this.open();      // ignore the echo of the Esc that just opened it
+    });
+  }
+  _apply(v) { CFG.camera.sensitivity = v * CFG.camera.sensitivityStep; this.out.textContent = String(v); }
+  open() { this.paused = true; this.openedAt = performance.now(); this.el.classList.add('open'); }
+  close(relock) {
+    this.paused = false; this.el.classList.remove('open');
+    if (relock && this.canvas.requestPointerLock) {
+      // Browsers may refuse to re-capture right after Esc; the game still resumes and a click on it captures again.
+      try { const r = this.canvas.requestPointerLock(); if (r && r.catch) r.catch(() => {}); } catch (e) { /* ignore */ }
+    }
+  }
+}
+
 /* ---------- 10. Bootstrap and main loop ---------- */
 async function main() {
   const canvas = document.getElementById('renderCanvas');
@@ -917,9 +989,11 @@ async function main() {
 
   // Input
   const keys = {};
+  const pause = new PauseMenu(canvas);
   const input = { fwd: 0, right: 0, run: false, jump: false };
   window.addEventListener('keydown', (e) => {
     keys[e.code] = true;
+    if (pause.paused) return;
     if (e.code === 'KeyT') player.explorer = !player.explorer;
     if (e.code === 'KeyM') ui.toggleMap();
     if (e.code === 'KeyF') ui.toggleDebug();
@@ -927,6 +1001,7 @@ async function main() {
   });
   window.addEventListener('keyup', (e) => { keys[e.code] = false; });
   window.addEventListener('blur', () => { for (const k in keys) keys[k] = false; });
+  pause.el.addEventListener('wheel', (e) => e.stopPropagation(), { passive: true });
   window.addEventListener('resize', () => engine.resize());
 
   // Wait for the sectors around the spawn before letting the player move
@@ -944,11 +1019,14 @@ async function main() {
         player.pos.y = world.groundAt(player.pos.x, player.pos.z, 5) || 0.1;
       }
     } else {
+      if (pause.paused) { for (const k in keys) keys[k] = false; input.fwd = input.right = 0; input.run = input.jump = false; }
+      else {
       input.fwd = (keys.KeyW || keys.ArrowUp ? 1 : 0) - (keys.KeyS || keys.ArrowDown ? 1 : 0);
       input.right = (keys.KeyD || keys.ArrowRight ? 1 : 0) - (keys.KeyA || keys.ArrowLeft ? 1 : 0);
       input.run = !!(keys.ShiftLeft || keys.ShiftRight);
       input.jump = !!keys.Space;
       player.update(dt, input, rig.cam.alpha);
+      }
     }
     rig.follow(player.pos);
     ui.update(dt, engine, player, mgr, rig.cam.alpha, drawCalls);
@@ -965,7 +1043,7 @@ async function main() {
   window.GTOP = {
     engine, scene, world, mgr, player, rig, config, CFG,
     teleport(x, z, y) { player.pos.set(x, y === undefined ? 30 : y, z); player.vy = 0; player.grounded = false; mgr.lastSX = -999; },
-    isReady: () => ready,
+    isReady: () => ready, pause,
     stats: () => ({ ...mgr.counts(), ...mgr.stats, fps: engine.getFps(), drawCalls }),
   };
 }
