@@ -916,7 +916,7 @@ class Ragdoll {
       this.world.pushOutOfBuildings(p, r);
       p.px += p.x - bx; p.pz += p.z - bz;
       const fl = this.floorAt(p.x, p.z, p.y) + r;
-      if (p.y < fl) { p.y = fl; p.py = p.y; p.px = p.x - (p.x - p.px) * 0.55; p.pz = p.z - (p.z - p.pz) * 0.55; }   // friction, no bounce
+      if (p.y < fl) { p.y = fl; p.py = p.y; p.px = p.x - (p.x - p.px) * 0.9; p.pz = p.z - (p.z - p.pz) * 0.9; }   // friction (bodies keep sliding), no bounce
     }
   }
   update(dt) {
@@ -1088,14 +1088,21 @@ class Player {
     const ml = Math.hypot(mx, mz);
     let target = 0;
     if (ml > 0) { mx /= ml; mz /= ml; target = input.run ? C.run : C.walk; if (this.explorer) target *= C.explorerMul; }
-    this.speed += (target - this.speed) * Math.min(1, dt * 12);
     if (ml > 0) { const ty = Math.atan2(mx, mz); let dy = ty - this.yaw; dy = Math.atan2(Math.sin(dy), Math.cos(dy)); this.yaw += dy * Math.min(1, dt * 14); }
-    this.vx = mx * this.speed; this.vz = mz * this.speed;
+    if (this.grounded) {
+      this.speed += (target - this.speed) * Math.min(1, dt * 12);
+      this.vx = mx * this.speed; this.vz = mz * this.speed;
+    } else {            // in the air the momentum is kept; the keys only steer weakly
+      const k = Math.min(1, dt * 1.2);
+      if (ml > 0) { this.vx += (mx * target - this.vx) * k; this.vz += (mz * target - this.vz) * k; }
+      this.speed = Math.hypot(this.vx, this.vz);
+    }
+    const moving = this.speed > 0.05;
     // horizontal move in small sub-steps, axis by axis (sliding along walls). In the air the player may leave
     // the ground area (jumping off a bridge or the shore).
     const dist = this.speed * dt, steps = Math.max(1, Math.ceil(dist / 0.4));
     const sdx = this.vx * dt / steps, sdz = this.vz * dt / steps;
-    for (let s = 0; s < steps && ml > 0; s++) {
+    for (let s = 0; s < steps && moving; s++) {
       let nx = this.pos.x + sdx;
       let g = w.groundAt(nx, this.pos.z, this.pos.y);
       if (!this.grounded ? w.surfaceType(nx, this.pos.z) !== -1 : (!isNaN(g) && g - this.pos.y <= C.stepUp)) this.pos.x = nx;
@@ -1298,7 +1305,7 @@ class Vehicle {
     if (this.steerNode) this.steerNode.rotation.y = this.steer * 0.7;
   }
   _stepGround(dt, world) {
-    const S = this.spec, c = this.ctl; this._dt = dt;
+    const S = this.spec, c = this.ctl; this._dt = dt; this.impact = 0; this.impV = [this.vx, this.vz];
     let sy = Math.sin(this.yaw), cy = Math.cos(this.yaw);
     let f = this.vx * sy + this.vz * cy, l = this.vx * cy - this.vz * sy;
     let acc = 0;
@@ -1343,7 +1350,7 @@ class Vehicle {
     else this.roll += (-yawRate * Math.abs(f) * 0.004 - this.roll) * Math.min(1, dt * 5);
   }
   _stepHeli(dt, world) {
-    const S = this.spec, c = this.ctl; this._dt = dt;
+    const S = this.spec, c = this.ctl; this._dt = dt; this.impact = 0; this.impV = [this.vx, this.vz];
     this.rotor += ((this.driver ? 1 : 0) - this.rotor) * Math.min(1, dt * 1.4);
     const power = this.rotor > 0.85 ? 1 : 0;
     this.yaw += c.yaw * S.yawRate * dt * power;
@@ -1355,7 +1362,7 @@ class Vehicle {
     const ox = this.x, oz = this.z;
     this.x += this.vx * dt; this.z += this.vz * dt; this.y = Math.min(450, this.y + this.vy * dt);
     const p = { x: this.x, z: this.z, y: this.y + 0.4 }; world.pushOutOfBuildings(p, S.radius, this.y + 0.4);   // only below roof level
-    if (p.x !== this.x || p.z !== this.z) { const dx = p.x - this.x, dz = p.z - this.z, n = Math.hypot(dx, dz) || 1, vn = (this.vx * dx + this.vz * dz) / n; if (vn < 0) { this.vx -= vn * dx / n * 1.2; this.vz -= vn * dz / n * 1.2; } this.x = p.x; this.z = p.z; }
+    if (p.x !== this.x || p.z !== this.z) { const dx = p.x - this.x, dz = p.z - this.z, n = Math.hypot(dx, dz) || 1, vn = (this.vx * dx + this.vz * dz) / n; if (vn < 0) { this.impact = -vn; this.vx -= vn * dx / n * 1.2; this.vz -= vn * dz / n * 1.2; } this.x = p.x; this.z = p.z; }
     this.x = clamp(this.x, 10, 5990); this.z = clamp(this.z, 10, 5990);
     const g = world.groundAt(this.x, this.z, this.y + 0.5), gy = isNaN(g) ? 1.2 : g;   // open water: hover limit
     this.grounded = this.y <= gy + 0.02;
@@ -1488,6 +1495,7 @@ class Pedestrians {
     for (let i = L.length - 1; i >= 0; i--) {
       const p = L[i];
       if ((p.x - cx) ** 2 + (p.z - cz) ** 2 > 150 * 150 || p.lost > 4) { this._drop(p); L.splice(i, 1); continue; }
+      if (p.fly) { this._fly(p, dt); if (p.life <= 0) { this._drop(p); L.splice(i, 1); } continue; }
       let hx = 0, hz = 0, scared = false;
       for (const t of threats) { const dx = p.x - t[0], dz = p.z - t[1]; if (dx * dx + dz * dz < 100) { scared = true; hx = dx; hz = dz; break; } }   // fast vehicle close by: run away
       if (p.flee > 0) { p.flee -= dt; if (!scared) { scared = true; hx = Math.sin(p.hd); hz = Math.cos(p.hd); } }
@@ -1513,6 +1521,29 @@ class Pedestrians {
         p.phase += p.speed * dt * 3.6;
       }
       this._pose(p);
+    }
+  }
+  // hit by a vehicle: the pedestrian is thrown in the direction of travel, tumbles, lies on the ground and disappears
+  hit(p, vx, vz, speed) {
+    if (p.fly) return;
+    const r = this.rnd; p.fly = true; p.life = 5; p.speed = 0; p.fvx = vx * 1.05 + (r() - 0.5) * 2; p.fvz = vz * 1.05 + (r() - 0.5) * 2; p.vy = 4 + Math.min(speed, 30) * 0.3;
+    p.tx = 0; p.tz = 0; p.spx = (r() < 0.5 ? -1 : 1) * (6 + r() * 5); p.spz = (r() - 0.5) * 6; p.phase = 0;
+  }
+  _fly(p, dt) {
+    const W = this.world; p.life -= dt; p.vy -= 22 * dt;
+    p.x += p.fvx * dt; p.z += p.fvz * dt; p.y += p.vy * dt;
+    const q = { x: p.x, z: p.z, y: p.y + 0.8 }; W.pushOutOfBuildings(q, 0.3, q.y);
+    if (q.x !== p.x || q.z !== p.z) { p.x = q.x; p.z = q.z; p.fvx *= -0.2; p.fvz *= -0.2; }
+    const g = W.groundAt(p.x, p.z, p.y + 2), gy = isNaN(g) ? -1.6 : g;
+    let down = false;
+    if (p.y <= gy) { p.y = gy; down = true; if (p.vy < -2) p.vy = -p.vy * 0.25; else p.vy = 0; const f = Math.exp(-3.5 * dt); p.fvx *= f; p.fvz *= f; }
+    if (down && Math.abs(p.vy) < 1) { p.tx += (Math.round((p.tx - Math.PI / 2) / Math.PI) * Math.PI + Math.PI / 2 - p.tx) * Math.min(1, dt * 7); p.tz *= Math.max(0, 1 - dt * 7); }
+    else { p.tx += p.spx * dt; p.tz += p.spz * dt; }
+    BABYLON.Matrix.RotationYawPitchRollToRef(p.yaw, p.tx, p.tz, this._M || (this._M = new BABYLON.Matrix()));
+    const P = p.parts, cy = p.y + (down ? 0.3 : 0.85), o = this._o || (this._o = new BABYLON.Vector3());
+    for (const k of this.names) {
+      BABYLON.Vector3.TransformCoordinatesFromFloatsToRef(0, k.startsWith('leg') ? -0.03 : -0.85, 0, this._M, o);
+      P[k].position.set(p.x + o.x, cy + o.y, p.z + o.z); P[k].rotation.set(p.tx, p.yaw, p.tz);
     }
   }
   _pose(p) {
@@ -1636,6 +1667,8 @@ class VehicleSystem {
     for (const v of this.vehicles) v.step(dt, W);
     this._collide();
     this._hitPlayer(dt);
+    this._crash(); this._hitPeds(); this._debrisStep(dt);
+    if (this.pending && --this.pending.f <= 0) { const q = this.pending; this.pending = null; if (pl.mode === 'normal') { pl.vx = q.vx; pl.vz = q.vz; if (q.kind === 'boom') pl.kill('explosion'); else pl.startRagdoll('crash', 0, 3, 0); } }
     if (c) { pl.pos.set(c.x, c.y, c.z); pl.vx = c.vx; pl.vz = c.vz; pl.yaw = c.yaw; pl.speed = c.speed; }
     // traffic and pedestrian population around the player
     this.spawnT -= dt; this.pedT -= dt;
@@ -1671,8 +1704,70 @@ class VehicleSystem {
           // a parked/idle vehicle is pushed only by the one that moves; both are pushed otherwise
           a.x += dx * ov * wa; a.z += dz * ov * wa; b.x -= dx * ov * wb; b.z -= dz * ov * wb;
           const vn = (a.vx - b.vx) * dx + (a.vz - b.vz) * dz;
+          if (vn < 0) { if (-vn > a.impact) { a.impact = -vn; a.impV = [a.vx, a.vz]; } if (-vn > b.impact) { b.impact = -vn; b.impV = [b.vx, b.vz]; } }
           if (vn < 0) { const j2 = -1.2 * vn / (1 / ma + 1 / mb); a.vx += dx * j2 / ma; a.vz += dz * j2 / ma; b.vx -= dx * j2 / mb; b.vz -= dz * j2 / mb; }
         }
+      }
+    }
+  }
+  // ---- crashes ----
+  _leaveSeat(c) {            // the player leaves the vehicle at its position (no checks: used when it crashes)
+    const pl = this.player;
+    pl.pos.set(c.x, c.y + 0.9, c.z); pl.vehicle = null; pl.grounded = false; pl.vy = 0; pl.yaw = c.yaw; pl.fallTime = 0;
+    pl.root.setEnabled(true); pl.blob.setEnabled(true); pl._animate(0);
+    c.setDriver(null); if (c.kind !== 'heli') c.ctl.hand = true;
+    this.cur = null; this.rig.setVehicle(null);
+  }
+  _crash() {
+    const c = this.cur; if (!c || this.pending) return;
+    const lim = c.kind === 'car' ? 13 : c.kind === 'moto' ? 10 : 6;
+    if (c.impact < lim) return;
+    if (c.kind === 'heli') {       // explodes: the player dies and comes back at the last safe spot
+      const x = c.x, y = c.y, z = c.z, vx = c.vx, vy = c.vy, vz = c.vz;
+      this._leaveSeat(c); this.removeVehicle(c); this._explosion(x, y + 1.2, z, vx, vy, vz);
+      this.pending = { f: 2, kind: 'boom', vx: vx * 0.4, vz: vz * 0.4 };
+    } else {                       // thrown out of the seat in the direction of travel
+      const vx = c.impV[0], vz = c.impV[1]; this._leaveSeat(c);
+      this.pending = { f: 2, kind: 'crash', vx: vx * 0.95, vz: vz * 0.95 }; this.hitCd = 3;
+    }
+  }
+  _explosion(x, y, z, vx, vy, vz) {
+    const sc = this.scene, r = this.rnd;
+    if (!this.debMats) {
+      const mk = (hex, em) => { const m = new BABYLON.StandardMaterial('mat_deb', sc); m.diffuseColor = BABYLON.Color3.FromHexString(hex); m.specularColor = BABYLON.Color3.Black(); if (em) m.emissiveColor = BABYLON.Color3.FromHexString(hex); return m; };
+      this.debMats = ['#e8e8e8', '#c0392b', '#2b2b2b', '#223a52'].map((h) => mk(h)); this.fireMat = mk('#ff9a2e', true); this.fireMat.alpha = 0.85;
+    }
+    this.debris = this.debris || [];
+    for (let i = 0; i < 18; i++) {
+      const m = BABYLON.MeshBuilder.CreateBox('deb', { width: 0.3 + r() * 1.1, height: 0.2 + r() * 0.7, depth: 0.3 + r() * 1.3 }, sc);
+      m.material = this.debMats[i % 4]; m.position.set(x + (r() - 0.5) * 3, y + (r() - 0.5) * 1.5, z + (r() - 0.5) * 3); m.isPickable = false;
+      this.debris.push({ m, vx: vx * 0.5 + (r() - 0.5) * 18, vy: 5 + r() * 12, vz: vz * 0.5 + (r() - 0.5) * 18, wx: (r() - 0.5) * 12, wy: (r() - 0.5) * 12, life: 7 });
+    }
+    const f = BABYLON.MeshBuilder.CreateSphere('flash', { diameter: 3, segments: 6 }, sc); f.material = this.fireMat; f.position.set(x, y, z); f.isPickable = false;
+    this.debris.push({ m: f, flash: true, t: 0, life: 0.7 });
+  }
+  _debrisStep(dt) {
+    const D = this.debris; if (!D || !D.length) return;
+    for (let i = D.length - 1; i >= 0; i--) {
+      const d = D[i]; d.life -= dt;
+      if (d.flash) { d.t += dt; const k = 1 + d.t * 9; d.m.scaling.set(k, k, k); d.m.visibility = Math.max(0, d.life / 0.7); }
+      else {
+        d.vy -= 22 * dt; const m = d.m; m.position.x += d.vx * dt; m.position.y += d.vy * dt; m.position.z += d.vz * dt; m.rotation.x += d.wx * dt; m.rotation.y += d.wy * dt;
+        const g = this.world.groundAt(m.position.x, m.position.z, m.position.y + 2), gy = isNaN(g) ? -1.6 : g;
+        if (m.position.y < gy + 0.15) { m.position.y = gy + 0.15; d.vy = d.vy < -3 ? -d.vy * 0.25 : 0; const f = Math.exp(-4 * dt); d.vx *= f; d.vz *= f; d.wx *= f; d.wy *= f; }
+      }
+      if (d.life <= 0) { d.m.dispose(); D.splice(i, 1); }
+    }
+  }
+  _hitPeds() {
+    const pl = this.player, L = this.peds.list; if (!L.length) return;
+    for (const v of this.vehicles) {
+      if (v.kind === 'heli' || v.speed < 2.5 || Math.abs(v.x - pl.pos.x) > 130 || Math.abs(v.z - pl.pos.z) > 130) continue;
+      const S = v.spec, sy = Math.sin(v.yaw), cy = Math.cos(v.yaw), hl = S.len / 2 + 0.2, hw = S.wid / 2 + 0.3;
+      for (const p of L) {
+        if (p.fly) continue;
+        const dx = p.x - v.x, dz = p.z - v.z; if (dx * dx + dz * dz > 16 || Math.abs(p.y - v.y) > 1.8) continue;
+        if (Math.abs(dx * sy + dz * cy) < hl && Math.abs(dx * cy - dz * sy) < hw) this.peds.hit(p, v.vx, v.vz, v.speed);
       }
     }
   }
