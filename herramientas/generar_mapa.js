@@ -563,6 +563,13 @@ const config = {
   bridges: bridges.map((b) => ({ name: b.name, axis: b.axis, line: b.line, from: b.A, to: b.B, width: b.w })),
 };
 fs.writeFileSync(path.join(OUT, 'configuracion.json'), JSON.stringify(config, null, 1));
+// Road graph for the runtime AI (traffic): grid nodes id = j*NL + i at (50+100*i, 50+100*j).
+// edges: [i, j, axis(0 = along x, 1 = along z), tier]; bridges: [axis, line, from, to, width] (straight links between two grid nodes)
+fs.writeFileSync(path.join(OUT, 'red_vial.json'), JSON.stringify({
+  nl: NL, origin: LINE0, step: STEP,
+  edges: Array.from(edges.values()).map((e) => [e.i, e.j, e.axis === 'x' ? 0 : 1, e.tier]),
+  bridges: bridges.map((b) => [b.axis === 'x' ? 0 : 1, b.line, b.A, b.B, b.w]),
+}));
 
 // low-res minimap (25 m per pixel): 0 water, 1 land, 2 road, 3 bridge, 4 park
 {
