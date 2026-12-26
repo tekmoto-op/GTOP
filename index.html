@@ -64,7 +64,7 @@
 <div id="hud"></div>
 <canvas id="minimap" width="240" height="240"></canvas>
 <div id="msg"></div>
-<div id="hint">Esc · pausa · v7</div>
+<div id="hint">Esc · pausa · v8</div>
 <div id="pause">
   <div id="pausePanel" role="dialog" aria-label="Menú de pausa">
     <h2>PAUSA</h2>
@@ -83,6 +83,7 @@
       <div class="card" tabindex="0" data-tip="Disparar o lanzar (con el ratón capturado; en el rifle, mantener)">Clic</div>
       <div class="card" tabindex="0" data-tip="Recargar el arma">R</div>
       <div class="card" tabindex="0" data-tip="Adelantar la hora 2 horas">N</div>
+      <div class="card" tabindex="0" data-tip="Activar / quitar las sombras">L</div>
       <div class="card" tabindex="0" data-tip="Mapa completo">M</div>
       <div class="card" tabindex="0" data-tip="Mostrar / ocultar datos de rendimiento">I</div>
       <div class="card" tabindex="0" data-tip="Pausa">Esc</div>
@@ -93,7 +94,7 @@
     <button id="resume" type="button">Continuar</button>
   </div>
 </div>
-<div id="loading"><h1>GTOP</h1><div style="opacity:.7">versión 7 · día y noche</div><div id="loadingText">Cargando…</div><div id="bar"><div></div></div><div id="error"></div></div>
+<div id="loading"><h1>GTOP</h1><div style="opacity:.7">versión 8 · sombras</div><div id="loadingText">Cargando…</div><div id="bar"><div></div></div><div id="error"></div></div>
 
 <script>
 (() => {
@@ -677,7 +678,7 @@ class DayNight {
       this.slow = 0.2;
       const f = clamp((this.hemi.intensity - 0.34) / 0.5, 0, 1) * 0.75 + 0.25;
       for (const m of this.scene.materials) {
-        if (!m.emissiveColor || /^(night_|fx_|mat_deb)/.test(m.name)) continue;
+        if (!m.emissiveColor || /^(night_|fx_|blob|mat_deb)/.test(m.name)) continue;
         if (this.mats.win.includes(m)) { m.ambientColor.set(0.12 * f, 0.12 * f, 0.13 * f); continue; }
         const base = m._baseE || (m._baseE = m.emissiveColor.clone());
         base.scaleToRef(f, m.emissiveColor);
@@ -687,6 +688,130 @@ class DayNight {
       if (this.clock.textContent !== text) this.clock.textContent = text;
     }
   }
+}
+
+/* ---------- 4c. Sun shadows ---------- */
+// The roofs of the nearby buildings are written into a height map. From it, and every time the sun has moved a
+// little, a second map is swept once: the height below which each spot is in shadow. A pixel then only needs ONE
+// texture read, so the shadows cost almost nothing per frame. Nothing is drawn twice, and they fall on the
+// ground, walls, roofs, vehicles and people.
+const SHADOW = { size: 512, span: 768, maxH: 200, on: true, sun: [0, 1, 0, 0], box: [0, 0, 1 / 768, 0], tex: null };
+class SunShadowPlugin extends BABYLON.MaterialPluginBase {
+  constructor(material) { super(material, 'SunShadow', 200, { SUNSHADOW: false }); this._enable(true); }
+  getClassName() { return 'SunShadowPlugin'; }
+  prepareDefines(defines) { defines.SUNSHADOW = SHADOW.on; }
+  getSamplers(list) { list.push('shHeight'); }
+  getUniforms() {
+    return { ubo: [{ name: 'shSun', size: 4, type: 'vec4' }, { name: 'shBox', size: 4, type: 'vec4' }],
+      fragment: '#ifdef SUNSHADOW\nuniform vec4 shSun;\nuniform vec4 shBox;\n#endif' };
+  }
+  bindForSubMesh(ubo) {
+    if (!SHADOW.on || !SHADOW.tex) return;
+    ubo.updateFloat4('shSun', SHADOW.sun[0], SHADOW.sun[1], SHADOW.sun[2], SHADOW.sun[3]);
+    ubo.updateFloat4('shBox', SHADOW.box[0], SHADOW.box[1], SHADOW.box[2], SHADOW.box[3]);
+    ubo.setTexture('shHeight', SHADOW.tex);
+  }
+  getCustomCode(type) {
+    if (type !== 'fragment') return null;
+    return {
+      CUSTOM_FRAGMENT_DEFINITIONS: `
+#ifdef SUNSHADOW
+uniform sampler2D shHeight;
+float sunShadow(vec3 p, vec3 n) {
+  if (shSun.w <= 0.001) return 0.0;
+  float ndl = dot(n, shSun.xyz);
+  if (ndl <= 0.02) return 0.0;                       // faces turned away are already dark
+  vec2 uv = (p.xz + n.xz * 1.6 - shBox.xy) * shBox.z;
+  if (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0) return 0.0;
+  float limit = texture2D(shHeight, uv).r * 200.0;
+  return clamp((limit - p.y - 0.5) * 0.7, 0.0, 1.0) * shSun.w * smoothstep(0.02, 0.18, ndl);
+}
+#endif`,
+      CUSTOM_FRAGMENT_BEFORE_FOG: `
+#if defined(SUNSHADOW) && defined(NORMAL)
+color.rgb *= 1.0 - sunShadow(vPositionW, normalW);
+#endif`,
+    };
+  }
+}
+let shadowRegistered = false;
+class ShadowMap {
+  constructor(scene, world) {
+    this.scene = scene; this.world = world; this.timer = 0; this.sig = ''; this.cx = -1e9; this.cz = -1e9;
+    this.data = new Uint8Array(SHADOW.size * SHADOW.size * 4);
+    this.roof = new Float32Array(SHADOW.size * SHADOW.size); this.cast = new Float32Array(SHADOW.size * SHADOW.size);
+    this.last = new BABYLON.Vector3(0, 0, 0);
+    SHADOW.tex = BABYLON.RawTexture.CreateRGBATexture(this.data, SHADOW.size, SHADOW.size, scene, false, false, BABYLON.Texture.BILINEAR_SAMPLINGMODE);
+    SHADOW.tex.wrapU = SHADOW.tex.wrapV = BABYLON.Texture.CLAMP_ADDRESSMODE;
+    let stored = null; try { stored = localStorage.getItem('gtop.shadows'); } catch (e) { /* storage may be blocked */ }
+    SHADOW.on = params.get('shadows') !== '0' && stored !== '0';
+  }
+  // must run before any material is created
+  static register() {
+    if (shadowRegistered) return; shadowRegistered = true;
+    BABYLON.RegisterMaterialPlugin('SunShadow', (m) => (m instanceof BABYLON.StandardMaterial && !/^(night_|fx_|blob)/.test(m.name) ? new SunShadowPlugin(m) : null));
+  }
+  toggle() {
+    SHADOW.on = !SHADOW.on;
+    try { localStorage.setItem('gtop.shadows', SHADOW.on ? '1' : '0'); } catch (e) { /* ignore */ }
+    this.scene.markAllMaterialsAsDirty(BABYLON.Material.AllDirtyFlag);
+    return SHADOW.on;
+  }
+  _rebuild(x, z) {                       // roof heights around (x, z)
+    const N = SHADOW.size, texel = SHADOW.span / N, x0 = Math.floor((x - SHADOW.span / 2) / texel) * texel, z0 = Math.floor((z - SHADOW.span / 2) / texel) * texel, H = this.roof;
+    H.fill(0);
+    for (const rt of this.world.sectors.values()) {
+      const a = rt.bx; if (!a) continue;
+      for (let k = 0; k < a.length; k += 5) {
+        const c0 = Math.max(0, Math.round((a[k] - x0) / texel)), c1 = Math.min(N, Math.round((a[k + 2] - x0) / texel));
+        const r0 = Math.max(0, Math.round((a[k + 1] - z0) / texel)), r1 = Math.min(N, Math.round((a[k + 3] - z0) / texel));
+        for (let r = r0; r < r1; r++) for (let c = c0; c < c1; c++) if (H[r * N + c] < a[k + 4]) H[r * N + c] = a[k + 4];
+      }
+    }
+    SHADOW.box[0] = x0; SHADOW.box[1] = z0; SHADOW.box[2] = 1 / SHADOW.span;
+    this.cx = x; this.cz = z;
+  }
+  // One pass over the map, starting on the sun side: the shadow height of a texel comes from its neighbour
+  // towards the sun, lowered by how much the sun ray drops over that distance.
+  _sweep(sun) {
+    const N = SHADOW.size, texel = SHADOW.span / N, H = this.roof, T = this.cast, D = this.data;
+    const major = Math.abs(sun.x) >= Math.abs(sun.z), a = major ? sun.x : sun.z, b = major ? sun.z : sun.x;
+    const sa = a >= 0 ? 1 : -1, slope = b / (Math.abs(a) || 1), len = texel * Math.sqrt(1 + slope * slope);
+    const drop = sun.y / (Math.hypot(sun.x, sun.z) || 1e-3) * len;
+    const k = Math.floor(slope), f = slope - k, stepA = major ? 1 : N, stepB = major ? N : 1, k255 = 255 / SHADOW.maxH;
+    for (let n = 0; n < N; n++) {
+      const i = sa > 0 ? N - 1 - n : n, up = i + sa;
+      for (let j = 0; j < N; j++) {
+        const o = i * stepA + j * stepB, j0 = j + k;
+        let v = 0;
+        if (n > 0 && j0 >= 0 && j0 < N - 1) {
+          const p = up * stepA + j0 * stepB, q = p + stepB;
+          v = (H[p] > T[p] ? H[p] : T[p]) * (1 - f) + (H[q] > T[q] ? H[q] : T[q]) * f - drop;
+        }
+        T[o] = v > 0 ? v : 0;
+        D[o * 4] = v > 0 ? Math.min(255, v * k255) : 0;
+      }
+    }
+    SHADOW.tex.update(D);
+    this.last.copyFrom(sun);
+  }
+  update(dt, x, z, sunDir, hour) {
+    // strength fades in after sunrise and out before sunset; no shadows by moonlight
+    const fade = clamp((hour - 6.1) / 1.1, 0, 1) * clamp((19 - hour) / 0.9, 0, 1);
+    SHADOW.sun[0] = sunDir.x; SHADOW.sun[1] = sunDir.y; SHADOW.sun[2] = sunDir.z; SHADOW.sun[3] = 0.36 * fade;
+    this.timer -= dt; if (this.timer > 0 || !SHADOW.on || !fade) return; this.timer = 0.4;
+    let sig = ''; for (const rt of this.world.sectors.values()) if (rt.bx) sig += rt.i + '.' + rt.j + ';';
+    let moved = BABYLON.Vector3.Dot(sunDir, this.last) < 0.99996;          // about half a degree
+    if (sig !== this.sig || Math.hypot(x - this.cx, z - this.cz) > 96) { this.sig = sig; this._rebuild(x, z); moved = true; }
+    if (moved) { const t0 = performance.now(); this._sweep(sunDir); this.ms = performance.now() - t0; }
+  }
+}
+// Soft round patch used under vehicles and pedestrians.
+function makeBlob(scene) {
+  const m = BABYLON.MeshBuilder.CreateDisc('blobSrc', { radius: 1, tessellation: 14 }, scene), mt = new BABYLON.StandardMaterial('blob', scene);
+  m.rotation.x = Math.PI / 2; m.bakeCurrentTransformIntoVertices();
+  mt.diffuseColor = mt.specularColor = mt.emissiveColor = BABYLON.Color3.Black(); mt.alpha = 0.3; mt.backFaceCulling = false; mt.zOffset = -5; mt.disableLighting = true;
+  m.material = mt; m.isVisible = false; m.isPickable = false; return m;
 }
 
 /* ---------- 5. World (sector data, surface queries, collisions) ---------- */
@@ -1714,7 +1839,7 @@ const PED_LINKS = [[0, 1, 0.46], [1, 2, 0.28], [1, 3, 0.63], [1, 4, 0.63], [0, 5
 const PED_CENTER = { body: [0, 1.06, 0], head: [0, 1.47, 0], hair: [0, 1.56, -0.03], legL: [-0.095, -0.41, 0], legR: [0.095, -0.41, 0], armL: [-0.25, -0.3, 0], armR: [0.25, -0.3, 0] };
 class Pedestrians {
   constructor(scene, world, rnd) {
-    this.scene = scene; this.world = world; this.rnd = rnd; this.list = []; this.MAX = 48;
+    this.scene = scene; this.world = world; this.rnd = rnd; this.list = []; this.MAX = 48; this.blobSrc = makeBlob(scene);
     const W = rgb('#ffffff'); this.names = ['body', 'head', 'hair', 'legL', 'legR', 'armL', 'armR']; this.src = {};
     const mk = (key, build) => {
       const g = new GeoBuf(); build(g);
@@ -1756,9 +1881,10 @@ class Pedestrians {
     cols.legL = cols.legR = pant; cols.armL = cols.armR = cols.head; cols.hair = this.hairs[Math.floor(r() * this.hairs.length)];
     for (const k of this.names) { const i = this.src[k].createInstance('p'), c = cols[k]; i.instancedBuffers.instanceColor = new BABYLON.Color4(c[0], c[1], c[2], 1); i.isPickable = false; i.rotationQuaternion = null; p.parts[k] = i; }
     const g = this.world.groundAt(x, z, 2); if (!isNaN(g)) p.y = g;
+    p.blob = this.blobSrc.createInstance('pb'); p.blob.scaling.set(0.36, 1, 0.3); p.blob.isPickable = false;
     this.list.push(p); this._pose(p); return p;
   }
-  _drop(p) { for (const k of this.names) p.parts[k].dispose(); }
+  _drop(p) { for (const k of this.names) p.parts[k].dispose(); p.blob.dispose(); }
   // nearest walkable position around (x,z) within `max` metres, or null
   findWalkable(x, z, max) {
     for (let rad = 1; rad <= max; rad += 1) for (let k = 0; k < 12; k++) { const a = k / 12 * 6.283, px = x + Math.cos(a) * rad, pz = z + Math.sin(a) * rad; if (this.world.walkable(px, pz)) return [px, pz]; }
@@ -1843,7 +1969,7 @@ class Pedestrians {
   hit(p, vx, vz, speed, style) {
     if (p.fly) return;
     const r = this.rnd, lift = 1.5 + Math.min(speed, 30) * 0.33;
-    p.fly = true; p.life = 5; p.speed = 0; p.surrender = false; p.style = style || (r() < 0.5 ? 'joint' : 'lego');
+    p.fly = true; p.life = 5; p.speed = 0; p.blob.setEnabled(false); p.surrender = false; p.style = style || (r() < 0.5 ? 'joint' : 'lego');
     const sy = Math.sin(p.yaw), cy = Math.cos(p.yaw), at = (x, y, z) => new BABYLON.Vector3(p.x + x * cy + z * sy, p.y + y, p.z - x * sy + z * cy);
     if (p.style === 'joint') {
       const h = 1 / 60;
@@ -1926,6 +2052,7 @@ class Pedestrians {
     const sw = Math.sin(p.phase) * Math.min(0.75, p.speed * 0.4), P = p.parts, panic = p.flee > 0 || p.surrender;
     for (const k of this.names) { P[k].position.set(p.x, p.y + PED_PIVOT[k], p.z); P[k].rotation.set(0, p.yaw, 0); }
     P.legL.rotation.x = sw; P.legR.rotation.x = -sw;
+    if (p.blob) p.blob.position.set(p.x, p.y + 0.03, p.z);
     P.armL.rotation.x = panic ? -2.7 + sw * 0.5 : -sw * 0.8; P.armR.rotation.x = panic ? -2.7 - sw * 0.5 : sw * 0.8;    // hands up when scared
   }
 }
@@ -1968,7 +2095,16 @@ class VehicleSystem {
     }
     return null;
   }
-  removeVehicle(v) { const i = this.vehicles.indexOf(v); if (i >= 0) this.vehicles.splice(i, 1); if (v === this.heli) this.heli = null; v.dispose(); }
+  removeVehicle(v) { const i = this.vehicles.indexOf(v); if (i >= 0) this.vehicles.splice(i, 1); if (v === this.heli) this.heli = null; if (v.blob) v.blob.dispose(); v.dispose(); }
+  blobs() {        // contact shadow under every vehicle (the helicopter's stays on the ground while it flies)
+    const src = this.peds.blobSrc;
+    for (const v of this.vehicles) {
+      if (!v.blob) { v.blob = src.createInstance('vb'); v.blob.isPickable = false; const S = v.spec; if (v.kind === 'heli') v.blob.scaling.set(1.8, 1, 2.8); else v.blob.scaling.set(S.wid * 0.72, 1, S.len * 0.6); v.gy = v.y; }
+      let y = v.y;
+      if (v.kind === 'heli') { const g = this.world.groundAt(v.x, v.z, v.y + 0.5); y = isNaN(g) ? -0.55 : g; }
+      v.blob.position.set(v.x, y + 0.05, v.z); v.blob.rotation.y = v.yaw;
+    }
+  }
 
   // ---- keys ----
   callHeli() {                // [O]: a helicopter appears beside the player (the previous unoccupied one disappears)
@@ -2690,6 +2826,7 @@ async function main() {
   // Engine and scene
   const engine = new BABYLON.Engine(canvas, false, { powerPreference: 'high-performance', stencil: false, preserveDrawingBuffer: false }, true);
   engine.setHardwareScalingLevel(1 / CFG.resolutionScale);
+  ShadowMap.register();
   const scene = new BABYLON.Scene(engine);
   const sky = BABYLON.Color3.FromHexString(config.colors.sky);
   scene.clearColor = new BABYLON.Color4(sky.r, sky.g, sky.b, 1);
@@ -2707,6 +2844,7 @@ async function main() {
   const sky2 = new DayNight(scene, hemi, sun, mats);
   const ctx = { scene, mats, surface: config.surface, palette: config.palette, sky: sky2 };
   const mgr = new SectorManager(world, ctx);
+  const shadows = new ShadowMap(scene, world);
 
   // Sea
   const sea = BABYLON.MeshBuilder.CreateGround('sea', { width: 12000, height: 12000, subdivisions: 1 }, scene);
@@ -2755,6 +2893,7 @@ async function main() {
     if (e.code === 'Digit0' || e.code === 'Numpad0') weapons.select(null);
     if (e.code === 'KeyR') weapons.reload();
     if (e.code === 'KeyN' && !e.repeat) sky2.skip(2);
+    if (e.code === 'KeyL' && !e.repeat) { const on = shadows.toggle(); showMessage(on ? 'Sombras: sí' : 'Sombras: no'); clearTimeout(window.shadowMsg); window.shadowMsg = setTimeout(() => showMessage(''), 1500); }
     if (e.code === 'Space') e.preventDefault();
   });
   window.addEventListener('keyup', (e) => { keys[e.code] = false; });
@@ -2794,6 +2933,8 @@ async function main() {
     if (ready && !vs.cur) { const show = !(rig.fp > 0.5); player.root.setEnabled(show); player.blob.setEnabled(show && player.mode === 'normal'); }
     if (ready) weapons.update(dt, pause.paused);
     sky2.update(dt, pause.paused, rig.cam, vs.vehicles);
+    shadows.update(dt, player.pos.x, player.pos.z, sky2.sunDir, sky2.hour);
+    vs.blobs();
     ui.update(dt, engine, player, mgr, rig.cam.alpha, drawCalls);
   };
   function countAround(w, x, z, R) {
@@ -2806,7 +2947,7 @@ async function main() {
 
   // Debug / test hooks
   window.GTOP = {
-    engine, scene, world, mgr, player, rig, config, CFG, vs, weapons, sky: sky2,
+    engine, scene, world, mgr, player, rig, config, CFG, vs, weapons, sky: sky2, shadows,
     teleport(x, z, y) { player.pos.set(x, y === undefined ? 30 : y, z); player.vy = 0; player.grounded = false; mgr.lastSX = -999; },
     isReady: () => ready, pause,
     stats: () => ({ ...mgr.counts(), ...mgr.stats, fps: engine.getFps(), drawCalls }),
