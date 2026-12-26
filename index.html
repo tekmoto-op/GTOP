@@ -62,7 +62,7 @@
 <div id="hud"></div>
 <canvas id="minimap" width="240" height="240"></canvas>
 <div id="msg"></div>
-<div id="hint">Esc · pausa</div>
+<div id="hint">Esc · pausa · v6</div>
 <div id="pause">
   <div id="pausePanel" role="dialog" aria-label="Menú de pausa">
     <h2>PAUSA</h2>
@@ -90,7 +90,7 @@
     <button id="resume" type="button">Continuar</button>
   </div>
 </div>
-<div id="loading"><h1>GTOP</h1><div id="loadingText">Cargando…</div><div id="bar"><div></div></div><div id="error"></div></div>
+<div id="loading"><h1>GTOP</h1><div style="opacity:.7">versión 6 · primera persona</div><div id="loadingText">Cargando…</div><div id="bar"><div></div></div><div id="error"></div></div>
 
 <script>
 (() => {
@@ -2588,10 +2588,10 @@ async function main() {
     if (e.code === 'KeyI') ui.toggleDebug();
     if (e.code === 'KeyF' && !e.repeat && ready) vs.interact();
     if (e.code === 'KeyO' && !e.repeat && ready) vs.callHeli();
-    if (e.code === 'Digit1') weapons.select('rifle');
-    if (e.code === 'Digit2') weapons.select('shotgun');
-    if (e.code === 'Digit3') weapons.select('grenade');
-    if (e.code === 'Digit0') weapons.select(null);
+    if (e.code === 'Digit1' || e.code === 'Numpad1') weapons.select('rifle');
+    if (e.code === 'Digit2' || e.code === 'Numpad2') weapons.select('shotgun');
+    if (e.code === 'Digit3' || e.code === 'Numpad3') weapons.select('grenade');
+    if (e.code === 'Digit0' || e.code === 'Numpad0') weapons.select(null);
     if (e.code === 'KeyR') weapons.reload();
     if (e.code === 'Space') e.preventDefault();
   });
