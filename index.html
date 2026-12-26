@@ -64,7 +64,7 @@
 <div id="hud"></div>
 <canvas id="minimap" width="240" height="240"></canvas>
 <div id="msg"></div>
-<div id="hint">Esc · pausa · v8</div>
+<div id="hint">Esc · pausa · v9</div>
 <div id="pause">
   <div id="pausePanel" role="dialog" aria-label="Menú de pausa">
     <h2>PAUSA</h2>
@@ -84,6 +84,7 @@
       <div class="card" tabindex="0" data-tip="Recargar el arma">R</div>
       <div class="card" tabindex="0" data-tip="Adelantar la hora 2 horas">N</div>
       <div class="card" tabindex="0" data-tip="Activar / quitar las sombras">L</div>
+      <div class="card" tabindex="0" data-tip="Agua con olas / agua simple">J</div>
       <div class="card" tabindex="0" data-tip="Mapa completo">M</div>
       <div class="card" tabindex="0" data-tip="Mostrar / ocultar datos de rendimiento">I</div>
       <div class="card" tabindex="0" data-tip="Pausa">Esc</div>
@@ -94,7 +95,7 @@
     <button id="resume" type="button">Continuar</button>
   </div>
 </div>
-<div id="loading"><h1>GTOP</h1><div style="opacity:.7">versión 8 · sombras</div><div id="loadingText">Cargando…</div><div id="bar"><div></div></div><div id="error"></div></div>
+<div id="loading"><h1>GTOP</h1><div style="opacity:.7">versión 9 · agua</div><div id="loadingText">Cargando…</div><div id="bar"><div></div></div><div id="error"></div></div>
 
 <script>
 (() => {
@@ -812,6 +813,155 @@ function makeBlob(scene) {
   m.rotation.x = Math.PI / 2; m.bakeCurrentTransformIntoVertices();
   mt.diffuseColor = mt.specularColor = mt.emissiveColor = BABYLON.Color3.Black(); mt.alpha = 0.3; mt.backFaceCulling = false; mt.zOffset = -5; mt.disableLighting = true;
   m.material = mt; m.isVisible = false; m.isPickable = false; return m;
+}
+
+/* ---------- 4d. Water ---------- */
+// The sea is one object: a disc that follows the camera, dense near the centre. The shader adds a gentle swell,
+// small ripples from a tiling normal map generated here, a colour that depends on the view angle (sea colour
+// looking down, sky tone towards the horizon), the glint of the sun or the moon, and the building shadows.
+const SEA_Y = -0.6;
+const WAVE_GLSL = `
+uniform float time;
+// xy: direction * frequency, z: speed, w: height
+const vec4 W1 = vec4( 0.155,  0.058, 1.10, 0.070);
+const vec4 W2 = vec4(-0.093,  0.256, 1.55, 0.045);
+const vec4 W3 = vec4( 0.320, -0.314, 2.10, 0.030);
+float waveFade(vec2 p, vec2 eye) { return 1.0 - smoothstep(60.0, 220.0, distance(p, eye)); }
+`;
+const WATER_VS = `precision highp float;
+attribute vec3 position;
+uniform mat4 world, viewProjection;
+uniform vec3 eye;
+varying vec3 vPos;
+varying vec2 vSwell;                                             // slope of the swell, per vertex
+${WAVE_GLSL}
+float wave(vec4 w, vec2 p) { return w.w * sin(dot(p, w.xy) + time * w.z); }
+vec2 slope(vec4 w, vec2 p) { return w.xy * w.w * cos(dot(p, w.xy) + time * w.z); }
+void main() {
+  vec4 p = world * vec4(position, 1.0);
+  float near = waveFade(p.xz, eye.xz);
+  vSwell = (slope(W1, p.xz) + slope(W2, p.xz) + slope(W3, p.xz)) * near * 2.0;
+  p.y += (wave(W1, p.xz) + wave(W2, p.xz) + wave(W3, p.xz)) * near;
+  vPos = p.xyz;
+  gl_Position = viewProjection * p;
+}`;
+const WATER_FS = `precision highp float;
+varying vec3 vPos;
+uniform sampler2D ripples, shHeight;
+uniform vec3 eye, sunDir, sunColor, waterColor, skyColor, fogColor;
+uniform vec2 fogRange;
+uniform vec4 scroll, shBox;
+uniform float shadow, glint;
+varying vec2 vSwell;
+void main() {
+  vec2 p = vPos.xz;
+  vec3 toEye = eye - vPos;
+  float dist = length(toEye);
+  vec3 V = toEye / dist;
+  vec2 r = texture2D(ripples, p / 17.0 + scroll.xy).rg + texture2D(ripples, p.yx / 41.0 + scroll.zw).rg - 1.0;
+  float calm = 1.0 - 0.75 * smoothstep(80.0, 600.0, dist);       // flatter far away: no sparkling noise
+  vec2 s = vSwell + r * 0.33 * calm;
+  vec3 N = normalize(vec3(-s.x, 1.0, -s.y));
+  float ndv = max(dot(N, V), 0.0);
+  float fresnel = 0.04 + 0.96 * pow(1.0 - ndv, 4.0);
+  vec3 color = mix(waterColor * (0.82 + 0.3 * ndv), skyColor, clamp(fresnel, 0.0, 0.85));
+  color += waterColor * (N.x + N.z) * 0.22 * calm;              // light on one side of each ripple
+  float lit = 1.0;
+  if (shadow > 0.001) {
+    vec2 uv = (p - shBox.xy) * shBox.z;
+    if (uv.x > 0.0 && uv.y > 0.0 && uv.x < 1.0 && uv.y < 1.0) {
+      float k = clamp((texture2D(shHeight, uv).r * 200.0 - 0.5) * 0.7, 0.0, 1.0);
+      color *= 1.0 - k * shadow; lit = 1.0 - k;
+    }
+  }
+  float h = max(dot(reflect(-V, N), sunDir), 0.0);
+  color += sunColor * (pow(h, 260.0) * 1.3 + pow(h, 24.0) * 0.16) * glint * lit;
+  float f = clamp((fogRange.y - dist) / (fogRange.y - fogRange.x), 0.0, 1.0);
+  gl_FragColor = vec4(mix(fogColor, color, f), 1.0);
+}`;
+
+// Tiling slope map: a sum of small waves whose frequencies are whole numbers, so the edges match.
+function makeRipples(scene) {
+  const N = 256, rnd = mulberry32(7321), data = new Uint8Array(N * N * 4), waves = [];
+  for (let i = 0; i < 28; i++) {
+    let fx = 0, fz = 0; while (Math.hypot(fx, fz) < 3) { fx = Math.round(rnd() * 18 - 9); fz = Math.round(rnd() * 18 - 9); }
+    waves.push([fx, fz, rnd() * 6.283, 1 / Math.hypot(fx, fz)]);
+  }
+  const sx = new Float32Array(N * N), sz = new Float32Array(N * N); let max = 1e-6;
+  for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+    let a = 0, b = 0;
+    for (const [fx, fz, ph, amp] of waves) { const c = Math.cos((fx * x + fz * y) / N * 6.283185 + ph) * amp; a += c * fx; b += c * fz; }
+    sx[y * N + x] = a; sz[y * N + x] = b; max = Math.max(max, Math.abs(a), Math.abs(b));
+  }
+  for (let o = 0; o < N * N; o++) { data[o * 4] = 127.5 + sx[o] / max * 127; data[o * 4 + 1] = 127.5 + sz[o] / max * 127; data[o * 4 + 3] = 255; }
+  const t = BABYLON.RawTexture.CreateRGBATexture(data, N, N, scene, true, false, BABYLON.Texture.TRILINEAR_SAMPLINGMODE);
+  t.wrapU = t.wrapV = BABYLON.Texture.WRAP_ADDRESSMODE; t.anisotropicFilteringLevel = 1;
+  return t;
+}
+
+class Water {
+  constructor(scene, config) {
+    this.scene = scene; this.time = 0;
+    this.base = BABYLON.Color3.FromHexString(config.colors.water);
+    this.color = new BABYLON.Color3(); this.sunColor = new BABYLON.Color3(); this.skyColor = new BABYLON.Color3();
+    this.eye = new BABYLON.Vector3(); this.scroll = new BABYLON.Vector4(0, 0, 0, 0); this.box = new BABYLON.Vector4(0, 0, 0, 0);
+    this.fogRange = new BABYLON.Vector2(scene.fogStart, scene.fogEnd);
+    // the animated sea
+    const RINGS = 40, SEG = 72, R = 1100, pos = [0, 0, 0], ind = [];
+    for (let i = 1; i <= RINGS; i++) {
+      const r = R * Math.pow(i / RINGS, 2.2) + i * 0.6;
+      for (let j = 0; j < SEG; j++) { const a = j / SEG * Math.PI * 2; pos.push(Math.cos(a) * r, 0, Math.sin(a) * r); }
+    }
+    const at = (i, j) => 1 + (i - 1) * SEG + (j % SEG);
+    for (let j = 0; j < SEG; j++) ind.push(0, at(1, j), at(1, j + 1));
+    for (let i = 1; i < RINGS; i++) for (let j = 0; j < SEG; j++) ind.push(at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j), at(i + 1, j + 1), at(i, j + 1));
+    const mesh = new BABYLON.Mesh('water', scene), vd = new BABYLON.VertexData();
+    vd.positions = pos; vd.indices = ind; vd.applyToMesh(mesh);
+    const mat = new BABYLON.ShaderMaterial('water', scene, { vertexSource: WATER_VS, fragmentSource: WATER_FS }, {
+      attributes: ['position'],
+      uniforms: ['world', 'viewProjection', 'time', 'eye', 'sunDir', 'sunColor', 'waterColor', 'skyColor', 'fogColor', 'fogRange', 'scroll', 'shBox', 'shadow', 'glint'],
+      samplers: ['ripples', 'shHeight'],
+    });
+    mat.backFaceCulling = false; mat.setTexture('ripples', makeRipples(scene)); mat.setTexture('shHeight', SHADOW.tex);
+    mesh.material = mat; mesh.isPickable = false; mesh.alwaysSelectAsActiveMesh = true; mesh.position.y = SEA_Y;
+    this.mesh = mesh; this.mat = mat;
+    // the flat sea of earlier versions, kept as the light option
+    const flat = BABYLON.MeshBuilder.CreateGround('sea', { width: 12000, height: 12000, subdivisions: 1 }, scene);
+    flat.position.set(config.worldSize / 2, SEA_Y, config.worldSize / 2);
+    const fm = new BABYLON.StandardMaterial('sea', scene);
+    fm.diffuseColor = this.base.clone(); fm.specularColor = BABYLON.Color3.Black(); fm.emissiveColor = this.base.scale(0.35);
+    flat.material = fm; flat.isPickable = false; flat.freezeWorldMatrix(); this.flat = flat;
+    let stored = null; try { stored = localStorage.getItem('gtop.water'); } catch (e) { /* storage may be blocked */ }
+    // drawn after the other solid objects: pixels hidden by land and buildings are never shaded
+    this.mesh.isSea = this.flat.isSea = true;
+    scene.setRenderingOrder(0, (a, b) => (a.getMesh().isSea ? 1 : 0) - (b.getMesh().isSea ? 1 : 0));
+    this.set(params.get('water') !== '0' && stored !== '0');
+  }
+  set(on) { this.on = on; this.mesh.setEnabled(on); this.flat.setEnabled(!on); }
+  toggle() {
+    this.set(!this.on);
+    try { localStorage.setItem('gtop.water', this.on ? '1' : '0'); } catch (e) { /* ignore */ }
+    return this.on;
+  }
+  update(dt, paused, camera, day) {
+    if (!this.on) return;
+    if (!paused) this.time = (this.time + dt) % 3600;
+    const t = this.time, m = this.mat, c = camera.globalPosition, hemi = day.hemi, sun = day.sun;
+    this.eye.copyFrom(c); this.mesh.position.x = c.x; this.mesh.position.z = c.z;
+    const k = hemi.intensity + 0.12, s = sun.intensity * 0.3;
+    this.color.set(this.base.r * (hemi.diffuse.r * k + sun.diffuse.r * s), this.base.g * (hemi.diffuse.g * k + sun.diffuse.g * s), this.base.b * (hemi.diffuse.b * k + sun.diffuse.b * s));
+    day.sky.scaleToRef(1.04, this.skyColor);
+    const isDay = day.hour >= SUNRISE && day.hour < SUNSET;
+    const glint = isDay ? clamp((day.hour - SUNRISE) * 1.5, 0, 1) * clamp((SUNSET - day.hour) * 1.5, 0, 1) : 0.4;
+    this.sunColor.copyFrom(sun.diffuse);
+    this.scroll.set((t * 0.031) % 1, (t * 0.019) % 1, (t * -0.011) % 1, (t * 0.017) % 1);
+    this.box.set(SHADOW.box[0], SHADOW.box[1], SHADOW.box[2], 0);
+    m.setFloat('time', t); m.setVector3('eye', this.eye); m.setVector3('sunDir', day.sunDir);
+    m.setColor3('sunColor', this.sunColor); m.setColor3('waterColor', this.color); m.setColor3('skyColor', this.skyColor);
+    m.setColor3('fogColor', this.scene.fogColor); m.setVector2('fogRange', this.fogRange);
+    m.setVector4('scroll', this.scroll); m.setVector4('shBox', this.box);
+    m.setFloat('shadow', SHADOW.on ? SHADOW.sun[3] : 0); m.setFloat('glint', glint);
+  }
 }
 
 /* ---------- 5. World (sector data, surface queries, collisions) ---------- */
@@ -2846,13 +2996,7 @@ async function main() {
   const mgr = new SectorManager(world, ctx);
   const shadows = new ShadowMap(scene, world);
 
-  // Sea
-  const sea = BABYLON.MeshBuilder.CreateGround('sea', { width: 12000, height: 12000, subdivisions: 1 }, scene);
-  sea.position.set(config.worldSize / 2, -0.6, config.worldSize / 2);
-  const seaMat = new BABYLON.StandardMaterial('sea', scene);
-  seaMat.diffuseColor = BABYLON.Color3.FromHexString(config.colors.water); seaMat.specularColor = BABYLON.Color3.Black();
-  seaMat.emissiveColor = BABYLON.Color3.FromHexString(config.colors.water).scale(0.35);
-  sea.material = seaMat; sea.isPickable = false; sea.freezeWorldMatrix();
+  const water = new Water(scene, config);
 
   // Player, camera, UI
   const spawn = { x: parseFloat(params.get('x')) || config.spawn.x, y: config.spawn.y, z: parseFloat(params.get('z')) || config.spawn.z };
@@ -2894,6 +3038,7 @@ async function main() {
     if (e.code === 'KeyR') weapons.reload();
     if (e.code === 'KeyN' && !e.repeat) sky2.skip(2);
     if (e.code === 'KeyL' && !e.repeat) { const on = shadows.toggle(); showMessage(on ? 'Sombras: sí' : 'Sombras: no'); clearTimeout(window.shadowMsg); window.shadowMsg = setTimeout(() => showMessage(''), 1500); }
+    if (e.code === 'KeyJ' && !e.repeat) { const on = water.toggle(); showMessage(on ? 'Agua: con olas' : 'Agua: simple'); clearTimeout(window.shadowMsg); window.shadowMsg = setTimeout(() => showMessage(''), 1500); }
     if (e.code === 'Space') e.preventDefault();
   });
   window.addEventListener('keyup', (e) => { keys[e.code] = false; });
@@ -2935,6 +3080,7 @@ async function main() {
     sky2.update(dt, pause.paused, rig.cam, vs.vehicles);
     shadows.update(dt, player.pos.x, player.pos.z, sky2.sunDir, sky2.hour);
     vs.blobs();
+    water.update(dt, pause.paused, rig.cam, sky2);
     ui.update(dt, engine, player, mgr, rig.cam.alpha, drawCalls);
   };
   function countAround(w, x, z, R) {
@@ -2947,7 +3093,7 @@ async function main() {
 
   // Debug / test hooks
   window.GTOP = {
-    engine, scene, world, mgr, player, rig, config, CFG, vs, weapons, sky: sky2, shadows,
+    engine, scene, world, mgr, player, rig, config, CFG, vs, weapons, sky: sky2, shadows, water,
     teleport(x, z, y) { player.pos.set(x, y === undefined ? 30 : y, z); player.vy = 0; player.grounded = false; mgr.lastSX = -999; },
     isReady: () => ready, pause,
     stats: () => ({ ...mgr.counts(), ...mgr.stats, fps: engine.getFps(), drawCalls }),
