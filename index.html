@@ -52,6 +52,7 @@
 #death{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:radial-gradient(rgba(90,0,0,.35),rgba(30,0,0,.85));opacity:0;pointer-events:none;transition:opacity .5s;z-index:7}
 #death.on{opacity:1}
 #death h2{color:#f2f2f2;font:800 56px system-ui,sans-serif;letter-spacing:6px;text-shadow:0 4px 12px #000}
+#clock{position:fixed;right:14px;top:42px;color:#fff;font:600 15px system-ui,sans-serif;text-shadow:0 1px 3px #000;pointer-events:none;z-index:5}
 </style>
 <script src="https://cdn.jsdelivr.net/npm/babylonjs@7.30.0/babylon.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/babylonjs-loaders@7.30.0/babylonjs.loaders.min.js"></script>
@@ -59,10 +60,11 @@
 <body>
 <canvas id="renderCanvas" tabindex="0"></canvas>
 <div id="district"></div>
+<div id="clock"></div>
 <div id="hud"></div>
 <canvas id="minimap" width="240" height="240"></canvas>
 <div id="msg"></div>
-<div id="hint">Esc · pausa · v6</div>
+<div id="hint">Esc · pausa · v7</div>
 <div id="pause">
   <div id="pausePanel" role="dialog" aria-label="Menú de pausa">
     <h2>PAUSA</h2>
@@ -80,6 +82,7 @@
       <div class="card" tabindex="0" data-tip="Armas (primera persona): 1 rifle, 2 escopeta, 3 granada, 0 guardar">1 2 3 0</div>
       <div class="card" tabindex="0" data-tip="Disparar o lanzar (con el ratón capturado; en el rifle, mantener)">Clic</div>
       <div class="card" tabindex="0" data-tip="Recargar el arma">R</div>
+      <div class="card" tabindex="0" data-tip="Adelantar la hora 2 horas">N</div>
       <div class="card" tabindex="0" data-tip="Mapa completo">M</div>
       <div class="card" tabindex="0" data-tip="Mostrar / ocultar datos de rendimiento">I</div>
       <div class="card" tabindex="0" data-tip="Pausa">Esc</div>
@@ -90,7 +93,7 @@
     <button id="resume" type="button">Continuar</button>
   </div>
 </div>
-<div id="loading"><h1>GTOP</h1><div style="opacity:.7">versión 6 · primera persona</div><div id="loadingText">Cargando…</div><div id="bar"><div></div></div><div id="error"></div></div>
+<div id="loading"><h1>GTOP</h1><div style="opacity:.7">versión 7 · día y noche</div><div id="loadingText">Cargando…</div><div id="bar"><div></div></div><div id="error"></div></div>
 
 <script>
 (() => {
@@ -260,7 +263,6 @@ class Materials {
     this.road.zOffset = -2;
     this.road.diffuseTexture = this._roadTexture(scene);
     this.win = [0, 1, 2, 3, 4].map((s) => { const m = mk('mat_win' + s); m.diffuseTexture = this._windowTexture(scene, s); return m; });
-    for (const m of [this.flat, this.road, ...this.win]) m.freeze();
   }
   _windowTexture(scene, style) {
     const S = 64;
@@ -390,14 +392,33 @@ function addMarks(flat, d) {
   for (const [x0, z0, x1, z1] of d.m) flat.top(x0, z0, x1, z1, 0.14, white);
 }
 
+// Street lamps as [x, z, armX, armZ]: the ones of the map plus one near each end of every street, alternating sides.
+// The arm always points towards the roadway.
+function lampSpots(d) {
+  if (d._lamps) return d._lamps;
+  const out = [], line = (v) => 50 + Math.round((v - 50) / 100) * 100 - v;       // offset to the nearest grid road
+  for (let k = 0; k < d.l.length; k += 2) {
+    const x = d.l[k], z = d.l[k + 1], dx = line(x), dz = line(z);
+    if (Math.abs(dx) < Math.abs(dz)) out.push([x, z, Math.sign(dx) || 1, 0]); else out.push([x, z, 0, Math.sign(dz) || 1]);
+  }
+  for (const [xa, za, xb, zb, w] of d.r) {
+    const len = Math.hypot(xb - xa, zb - za); if (len < 60) continue;
+    const nx = (zb - za) / len, nz = -(xb - xa) / len, off = w / 2 + 0.9;
+    for (const [t, side] of [[0.2, 1], [0.8, -1]]) out.push([xa + (xb - xa) * t + nx * side * off, za + (zb - za) * t + nz * side * off, -nx * side, -nz * side]);
+  }
+  return (d._lamps = out);
+}
+
 function addProps(flat, d) {
   const pole = rgb('#4a4f55'), lampHead = rgb('#f2e7a8'), trunk = rgb('#6b4a32');
   const greens = [rgb('#3f7d3a'), rgb('#4c8b3f'), rgb('#2f6b3a'), rgb('#5a9a45')];
-  for (let k = 0; k < d.l.length; k += 2) {
-    const x = d.l[k], z = d.l[k + 1];
-    flat.box(x - 0.08, 0.25, z - 0.08, x + 0.08, 6, z + 0.08, pole);
-    flat.box(x - 0.06, 5.8, z - 0.06, x + 0.9, 5.95, z + 0.06, pole);
-    flat.box(x + 0.55, 5.62, z - 0.15, x + 1.05, 5.8, z + 0.15, lampHead);
+  for (const [x, z, ax, az] of lampSpots(d)) {
+    const bar = (u0, u1, hw, y0, y1, c) => {      // box running from u0 to u1 along the arm direction
+      const x0 = x + ax * u0 - Math.abs(az) * hw, x1 = x + ax * u1 + Math.abs(az) * hw, z0 = z + az * u0 - Math.abs(ax) * hw, z1 = z + az * u1 + Math.abs(ax) * hw;
+      flat.box(Math.min(x0, x1), y0, Math.min(z0, z1), Math.max(x0, x1), y1, Math.max(z0, z1), c);
+    };
+    flat.box(x - 0.08, 0.1, z - 0.08, x + 0.08, 6, z + 0.08, pole);
+    bar(0, 1.5, 0.06, 5.8, 5.95, pole); bar(1.1, 1.65, 0.15, 5.64, 5.8, lampHead);
   }
   for (let k = 0; k < d.t.length; k += 3) {
     const x = d.t[k], z = d.t[k + 1], sc = [1, 1.25, 1.55][d.t[k + 2]] || 1;
@@ -527,6 +548,145 @@ function* sectorBuilder(rt, ctx) {
   add(roads.toMesh(tag + '_roads', scene, M.road, true));
   yield;
   for (let k = 0; k < 5; k++) add(tex[k].toMesh(tag + '_bld' + k, scene, M.win[k], true));
+  if (ctx.sky) for (const m of ctx.sky.buildLamps(d, tag)) add(m);
+}
+
+/* ---------- 4b. Day and night cycle ---------- */
+// hour, sky, light colour (sun by day, moon by night), light intensity, ambient intensity, ambient tint
+const SKY_KEYS = [
+  [0.0, '#0b1026', '#9db4e8', 0.22, 0.34, '#8fa4d8'], [4.8, '#0e1430', '#9db4e8', 0.18, 0.34, '#8fa4d8'],
+  [5.9, '#8a5a78', '#ff9a70', 0.08, 0.42, '#c8a8c0'], [6.6, '#f0a070', '#ffb070', 0.40, 0.55, '#ffd8c0'],
+  [8.0, '#a9c9e6', '#ffe6c0', 0.55, 0.78, '#fff2e4'], [12.0, '#9fc4e0', '#ffffff', 0.58, 0.85, '#ffffff'],
+  [16.5, '#a6c3de', '#ffedc8', 0.55, 0.80, '#fff4e4'], [18.0, '#eaa066', '#ffa858', 0.55, 0.64, '#ffd4ac'],
+  [18.8, '#c4607a', '#ff7040', 0.22, 0.50, '#d8a0b0'], [19.8, '#2a2a58', '#9db4e8', 0.06, 0.40, '#9a9cd0'],
+  [21.0, '#0b1026', '#9db4e8', 0.22, 0.34, '#8fa4d8'], [24.0, '#0b1026', '#9db4e8', 0.22, 0.34, '#8fa4d8'],
+];
+// fraction of windows with the light on, by hour
+const WINDOW_KEYS = [[0, 0.3], [4, 0.14], [6, 0.18], [7.2, 0], [17.3, 0], [18.3, 0.12], [19.3, 0.34], [20.5, 0.52], [22, 0.6], [24, 0.3]];
+const SUNRISE = 6, SUNSET = 19;
+function keyAt(keys, h) { let i = 1; while (i < keys.length - 1 && keys[i][0] < h) i++; const a = keys[i - 1], b = keys[i]; return [a, b, clamp((h - a[0]) / (b[0] - a[0]), 0, 1)]; }
+
+class DayNight {
+  constructor(scene, hemi, sun, mats) {
+    this.scene = scene; this.hemi = hemi; this.sun = sun; this.mats = mats;
+    this.hour = parseFloat(params.get('time')); if (!(this.hour >= 0 && this.hour < 24)) this.hour = 10;
+    this.speed = 1 / 60;                     // game hours per real second: one full day every 24 minutes
+    this.lampsOn = false; this.lampMeshes = new Set(); this.slow = 0; this.litLevel = -1; this.pending = [];
+    this.sunDir = new BABYLON.Vector3(0, 1, 0);
+    this.sky = new BABYLON.Color3(); this.tint = new BABYLON.Color3();
+    this.c3 = new Map();
+    scene.ambientColor = new BABYLON.Color3(1, 1, 1);
+    this._windows(); this._lampMaterials(); this._celestial();
+    this.clock = document.getElementById('clock');
+  }
+  _col(hex) { let c = this.c3.get(hex); if (!c) { c = BABYLON.Color3.FromHexString(hex); this.c3.set(hex, c); } return c; }
+  // lit windows: an emissive texture of 8x8 bays, so the pattern does not repeat on every window
+  _windows() {
+    const rects = [[[4, 12, 26, 34], [33, 12, 27, 34]], [[8, 14, 18, 30], [38, 14, 18, 30]], [[20, 14, 24, 32]]];
+    this.glow = rects.map((list, style) => {
+      const t = new BABYLON.DynamicTexture('glow' + style, { width: 512, height: 512 }, this.scene, true), r = mulberry32(4100 + style), wins = [];
+      for (let by = 0; by < 8; by++) for (let bx = 0; bx < 8; bx++) for (const [x, y, w, h] of list)
+        wins.push({ x: bx * 64 + x, y: by * 64 + y, w, h, on: r(), col: ['#ffd66b', '#ffe39a', '#ffc24d', '#fff0c0'][Math.floor(r() * 4)] });
+      t.wrapU = t.wrapV = BABYLON.Texture.WRAP_ADDRESSMODE; t.uScale = t.vScale = 1 / 8;
+      const m = this.mats.win[style];
+      m.emissiveColor = new BABYLON.Color3(0, 0, 0); m.emissiveTexture = t; m.useEmissiveAsIllumination = true;
+      return { t, wins };
+    });
+    for (const m of this.mats.win) m.emissiveColor = new BABYLON.Color3(0, 0, 0);
+  }
+  _paint(i, level) {
+    const g = this.glow[i], c = g.t.getContext();
+    c.fillStyle = '#000000'; c.fillRect(0, 0, 512, 512);
+    for (const w of g.wins) if (w.on < level) { c.fillStyle = w.col; c.fillRect(w.x, w.y, w.w, w.h); }
+    g.t.update(true);
+  }
+  _lampMaterials() {
+    const sc = this.scene;
+    const head = new BABYLON.StandardMaterial('night_head', sc); head.disableLighting = true; head.diffuseColor = head.specularColor = BABYLON.Color3.Black(); head.emissiveColor = new BABYLON.Color3(1, 0.93, 0.62);
+    const tex = new BABYLON.DynamicTexture('lampPool', { width: 128, height: 128 }, sc, true), g = tex.getContext();
+    g.clearRect(0, 0, 128, 128);
+    const grad = g.createRadialGradient(64, 64, 4, 64, 64, 63); grad.addColorStop(0, 'rgba(255,255,255,0.9)'); grad.addColorStop(0.55, 'rgba(255,255,255,0.35)'); grad.addColorStop(1, 'rgba(255,255,255,0)');
+    g.fillStyle = grad; g.fillRect(0, 0, 128, 128); tex.hasAlpha = true; tex.update(true);
+    const pool = new BABYLON.StandardMaterial('night_pool', sc); pool.disableLighting = true; pool.diffuseColor = pool.specularColor = BABYLON.Color3.Black();
+    pool.emissiveColor = new BABYLON.Color3(1, 0.82, 0.45); pool.opacityTexture = tex; pool.alpha = 0.55; pool.disableDepthWrite = true; pool.zOffset = -6; pool.backFaceCulling = false;
+    this.headMat = head; this.poolMat = pool;
+    // headlight patch in front of every ground vehicle
+    const b = new GeoBuf(); b.quad([-2.2, 0.16, 2.0, 2.2, 0.16, 2.0, 3.2, 0.16, 13, -3.2, 0.16, 13], 0, -5, 6, [1, 1, 1], [0.15, 0.5, 0.85, 0.5, 1, 1, 0, 1]);
+    this.beam = b.toMesh('night_beam', sc, pool, true); this.beam.isVisible = false;
+  }
+  _celestial() {
+    const sc = this.scene, disc = (name, size, hex) => {
+      const m = BABYLON.MeshBuilder.CreateSphere(name, { diameter: size, segments: 8 }, sc), mt = new BABYLON.StandardMaterial('night_' + name, sc);
+      mt.disableLighting = true; mt.diffuseColor = mt.specularColor = BABYLON.Color3.Black(); mt.emissiveColor = BABYLON.Color3.FromHexString(hex); mt.fogEnabled = false;
+      m.material = mt; m.isPickable = false; m.alwaysSelectAsActiveMesh = true; return m;
+    };
+    this.sunMesh = disc('sunDisc', 26, '#fff0a8'); this.moonMesh = disc('moonDisc', 17, '#dfe6f5');
+    const g = new GeoBuf(), r = mulberry32(99);
+    for (let i = 0; i < 260; i++) {
+      const a = r() * 6.283, e = 0.12 + Math.pow(r(), 0.8) * 1.4, x = Math.cos(a) * Math.cos(e) * 500, y = Math.sin(e) * 500, z = Math.sin(a) * Math.cos(e) * 500, k = 0.5 + r() * 0.7;
+      g.box(x - k, y - k, z - k, x + k, y + k, z + k, [1, 1, 1], true);
+    }
+    const st = new BABYLON.StandardMaterial('night_stars', sc); st.disableLighting = true; st.diffuseColor = st.specularColor = BABYLON.Color3.Black(); st.emissiveColor = new BABYLON.Color3(0.85, 0.88, 1); st.fogEnabled = false;
+    this.stars = g.toMesh('stars', sc, st, false); this.stars.unfreezeWorldMatrix(); this.stars.alwaysSelectAsActiveMesh = true; this.stars.isPickable = false;
+  }
+  // called by the sector builder: glowing lamp heads and the light they cast on the street
+  buildLamps(d, tag) {
+    const heads = new GeoBuf(), pools = new GeoBuf(), out = [];
+    for (const [px, pz, ax, az] of lampSpots(d)) {
+      const x = px + ax * 1.38, z = pz + az * 1.38, cx = px + ax * 2.6, cz = pz + az * 2.6, R = 7.5;
+      heads.box(x - 0.25, 5.54, z - 0.25, x + 0.25, 5.65, z + 0.25, [1, 1, 1], true);
+      pools.quad([cx - R, 0.27, cz - R, cx + R, 0.27, cz - R, cx + R, 0.27, cz + R, cx - R, 0.27, cz + R], cx, -5, cz, [1, 1, 1], [0, 0, 1, 0, 1, 1, 0, 1]);
+    }
+    for (const m of [heads.toMesh(tag + '_lampH', this.scene, this.headMat, false), pools.toMesh(tag + '_lampP', this.scene, this.poolMat, true)]) if (m) { m.setEnabled(this.lampsOn); this.lampMeshes.add(m); out.push(m); }
+    return out;
+  }
+  skip(hours) { this.hour = (this.hour + hours) % 24; this.slow = 0; }
+  update(dt, paused, camera, vehicles) {
+    if (!paused) this.hour = (this.hour + dt * this.speed) % 24;
+    const h = this.hour, [a, b, t] = keyAt(SKY_KEYS, h);
+    const mix = (i, out) => BABYLON.Color3.LerpToRef(this._col(a[i]), this._col(b[i]), t, out);
+    mix(1, this.sky); this.scene.clearColor.set(this.sky.r, this.sky.g, this.sky.b, 1); this.scene.fogColor.copyFrom(this.sky);
+    mix(2, this.sun.diffuse); this.sun.intensity = a[3] + (b[3] - a[3]) * t;
+    this.hemi.intensity = a[4] + (b[4] - a[4]) * t; mix(5, this.hemi.diffuse); this.hemi.groundColor.copyFrom(this.hemi.diffuse).scaleInPlace(0.5);
+    // the sun rises in the east (+x), climbs towards the south and sets in the west; the moon is opposite
+    const day = h >= SUNRISE && h < SUNSET;
+    const ang = (h - SUNRISE) / (SUNSET - SUNRISE) * Math.PI, nang = ((h - SUNSET + 24) % 24) / (24 - SUNSET + SUNRISE) * Math.PI;
+    const u = day ? ang : nang;
+    this.sunDir.set(Math.cos(u), Math.max(0.06, Math.sin(u) * 0.85), -0.15 - Math.sin(u) * 0.45).normalize();
+    this.sun.direction.copyFrom(this.sunDir).scaleInPlace(-1);
+    const cp = camera.position;
+    const put = (m, on) => { m.setEnabled(on); if (on) m.position.set(cp.x + this.sunDir.x * 470, cp.y + this.sunDir.y * 470 - 12, cp.z + this.sunDir.z * 470); };
+    put(this.sunMesh, day); put(this.moonMesh, !day);
+    const night = h >= 19.3 || h < 6;
+    this.stars.setEnabled(night); if (night) this.stars.position.copyFrom(cp);
+    // street lamps and headlights
+    const lamps = h >= 18.4 || h < 6.6;
+    if (lamps !== this.lampsOn) { this.lampsOn = lamps; for (const m of this.lampMeshes) { if (m.isDisposed()) this.lampMeshes.delete(m); else m.setEnabled(lamps); } }
+    for (const v of vehicles) {
+      if (v.kind === 'heli') continue;
+      if (!v.beam) { v.beam = this.beam.createInstance('beam'); v.beam.parent = v.root; v.beam.isPickable = false; if (v.kind === 'moto') v.beam.scaling.x = 0.6; }
+      v.beam.setEnabled(lamps && !!v.driver);
+    }
+    // windows switch on gradually; one texture repainted per frame
+    const [wa, wb, wt] = keyAt(WINDOW_KEYS, h), level = Math.round((wa[1] + (wb[1] - wa[1]) * wt) * 40) / 40;
+    if (level !== this.litLevel) { this.litLevel = level; this.pending = [0, 1, 2]; }
+    if (this.pending.length) this._paint(this.pending.shift(), this.litLevel);
+    // the self-illumination of every material follows the ambient light, so nothing glows at night
+    this.slow -= dt;
+    if (this.slow <= 0) {
+      this.slow = 0.2;
+      const f = clamp((this.hemi.intensity - 0.34) / 0.5, 0, 1) * 0.75 + 0.25;
+      for (const m of this.scene.materials) {
+        if (!m.emissiveColor || /^(night_|fx_|mat_deb)/.test(m.name)) continue;
+        if (this.mats.win.includes(m)) { m.ambientColor.set(0.12 * f, 0.12 * f, 0.13 * f); continue; }
+        const base = m._baseE || (m._baseE = m.emissiveColor.clone());
+        base.scaleToRef(f, m.emissiveColor);
+      }
+      const hh = Math.floor(h), mm = Math.floor((h - hh) * 6) * 10;
+      const text = (day ? '☀ ' : '☾ ') + String(hh).padStart(2, '0') + ':' + String(mm).padStart(2, '0');
+      if (this.clock.textContent !== text) this.clock.textContent = text;
+    }
+  }
 }
 
 /* ---------- 5. World (sector data, surface queries, collisions) ---------- */
@@ -2544,7 +2704,8 @@ async function main() {
 
   const mats = new Materials(scene);
   const world = new World(config); world.index = index;
-  const ctx = { scene, mats, surface: config.surface, palette: config.palette };
+  const sky2 = new DayNight(scene, hemi, sun, mats);
+  const ctx = { scene, mats, surface: config.surface, palette: config.palette, sky: sky2 };
   const mgr = new SectorManager(world, ctx);
 
   // Sea
@@ -2593,6 +2754,7 @@ async function main() {
     if (e.code === 'Digit3' || e.code === 'Numpad3') weapons.select('grenade');
     if (e.code === 'Digit0' || e.code === 'Numpad0') weapons.select(null);
     if (e.code === 'KeyR') weapons.reload();
+    if (e.code === 'KeyN' && !e.repeat) sky2.skip(2);
     if (e.code === 'Space') e.preventDefault();
   });
   window.addEventListener('keyup', (e) => { keys[e.code] = false; });
@@ -2631,6 +2793,7 @@ async function main() {
     rig.follow(player.pos, dt, player.mode !== 'normal' && !rig.armed);
     if (ready && !vs.cur) { const show = !(rig.fp > 0.5); player.root.setEnabled(show); player.blob.setEnabled(show && player.mode === 'normal'); }
     if (ready) weapons.update(dt, pause.paused);
+    sky2.update(dt, pause.paused, rig.cam, vs.vehicles);
     ui.update(dt, engine, player, mgr, rig.cam.alpha, drawCalls);
   };
   function countAround(w, x, z, R) {
@@ -2643,7 +2806,7 @@ async function main() {
 
   // Debug / test hooks
   window.GTOP = {
-    engine, scene, world, mgr, player, rig, config, CFG, vs, weapons,
+    engine, scene, world, mgr, player, rig, config, CFG, vs, weapons, sky: sky2,
     teleport(x, z, y) { player.pos.set(x, y === undefined ? 30 : y, z); player.vy = 0; player.grounded = false; mgr.lastSX = -999; },
     isReady: () => ready, pause,
     stats: () => ({ ...mgr.counts(), ...mgr.stats, fps: engine.getFps(), drawCalls }),
