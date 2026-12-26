@@ -47,7 +47,7 @@
   #error { color: #ffb4b4; max-width: 560px; margin-top: 14px; font-size: 14px; }
 #fprompt{position:fixed;display:none;align-items:center;gap:8px;transform:translate(-50%,-100%);pointer-events:none;z-index:6;font:600 14px system-ui,sans-serif;color:#fff;text-shadow:0 1px 3px #000}
 #fprompt b{display:inline-block;min-width:28px;padding:3px 0;text-align:center;border-radius:6px;background:#f4f4f4;color:#111;border:2px solid #222;box-shadow:0 2px 0 #000;font-size:16px}
-#cross{position:fixed;left:50%;top:50%;width:6px;height:6px;margin:-4px 0 0 -4px;border:1px solid #000;background:#fff;border-radius:50%;pointer-events:none;display:none;z-index:5}
+#cross{position:fixed;left:50%;top:50%;width:22px;height:22px;margin:-11px 0 0 -11px;pointer-events:none;display:none;z-index:5;filter:drop-shadow(0 0 1px #000) drop-shadow(0 0 1px #000);background:linear-gradient(#fff,#fff) 0 50%/7px 2px no-repeat,linear-gradient(#fff,#fff) 100% 50%/7px 2px no-repeat,linear-gradient(#fff,#fff) 50% 0/2px 7px no-repeat,linear-gradient(#fff,#fff) 50% 100%/2px 7px no-repeat,linear-gradient(#fff,#fff) 50% 50%/2px 2px no-repeat}
 #weapon{position:fixed;right:14px;bottom:40px;display:none;padding:8px 14px;border-radius:8px;background:rgba(0,0,0,.55);color:#fff;font:600 16px system-ui,sans-serif;white-space:pre;pointer-events:none;z-index:5}
 #death{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:radial-gradient(rgba(90,0,0,.35),rgba(30,0,0,.85));opacity:0;pointer-events:none;transition:opacity .5s;z-index:7}
 #death.on{opacity:1}
@@ -77,7 +77,7 @@
       <div class="card" tabindex="0" data-tip="Modo explorador x4 (recorrer el mapa rápido)">T</div>
       <div class="card" tabindex="0" data-tip="Llamar a un helicóptero a tu lado">O</div>
       <div class="card" tabindex="0" data-tip="En vehículo: W acelerar, S frenar / marcha atrás, A D girar, Espacio freno de mano. Helicóptero: W S avanzar, A D girar, Espacio subir, Shift bajar">Vehículos</div>
-      <div class="card" tabindex="0" data-tip="Armas: 1 rifle, 2 escopeta, 3 granada, 0 guardar">1 2 3 0</div>
+      <div class="card" tabindex="0" data-tip="Armas (primera persona): 1 rifle, 2 escopeta, 3 granada, 0 guardar">1 2 3 0</div>
       <div class="card" tabindex="0" data-tip="Disparar o lanzar (con el ratón capturado; en el rifle, mantener)">Clic</div>
       <div class="card" tabindex="0" data-tip="Recargar el arma">R</div>
       <div class="card" tabindex="0" data-tip="Mapa completo">M</div>
@@ -1546,6 +1546,12 @@ class TrafficAI {
 
 /* ---------- 7d. Pedestrians (hardware-instanced box models, per-instance colour) ---------- */
 const PED_PIVOT = { body: 0, head: 0, hair: 0, legL: 0.82, legR: 0.82, armL: 1.28, armR: 1.28 };
+// joint ragdoll of a pedestrian: points (x, y in the standing pose) and links [a, b, length, minimumOnly]
+const PED_POINTS = [[0, 0.86], [0, 1.32], [0, 1.6], [-0.3, 0.76], [0.3, 0.76], [-0.1, 0.05], [0.1, 0.05]];    // hips, neck, head top, hands, feet
+const PED_LINKS = [[0, 1, 0.46], [1, 2, 0.28], [1, 3, 0.63], [1, 4, 0.63], [0, 5, 0.82], [0, 6, 0.82],
+  [0, 2, 0.66, true], [5, 6, 0.24, true], [0, 3, 0.25, true], [0, 4, 0.25, true], [1, 5, 0.9, true], [1, 6, 0.9, true], [3, 4, 0.2, true]];
+// centre of every piece, relative to its mesh origin (used when the figure comes apart)
+const PED_CENTER = { body: [0, 1.06, 0], head: [0, 1.47, 0], hair: [0, 1.56, -0.03], legL: [-0.095, -0.41, 0], legR: [0.095, -0.41, 0], armL: [-0.25, -0.3, 0], armR: [0.25, -0.3, 0] };
 class Pedestrians {
   constructor(scene, world, rnd) {
     this.scene = scene; this.world = world; this.rnd = rnd; this.list = []; this.MAX = 48;
@@ -1598,12 +1604,52 @@ class Pedestrians {
     for (let rad = 1; rad <= max; rad += 1) for (let k = 0; k < 12; k++) { const a = k / 12 * 6.283, px = x + Math.cos(a) * rad, pz = z + Math.sin(a) * rad; if (this.world.walkable(px, pz)) return [px, pz]; }
     return null;
   }
-  update(dt, cx, cz, threats) {
+  // pedestrians are solid for the player: the player is pushed most, the pedestrian gives way a little
+  _collide(p, pl) {
+    const dx = pl.pos.x - p.x, dz = pl.pos.z - p.z, d = Math.hypot(dx, dz), min = 0.62;
+    if (d >= min || Math.abs(pl.pos.y - p.y) > 1.2) return;
+    const nx = d > 1e-4 ? dx / d : 1, nz = d > 1e-4 ? dz / d : 0, ov = min - d;
+    pl.pos.x += nx * ov * 0.85; pl.pos.z += nz * ov * 0.85;
+    const x = p.x - nx * ov * 0.15, z = p.z - nz * ov * 0.15; if (this.world.walkable(x, z)) { p.x = x; p.z = z; }
+  }
+  _face(p, ang, dt) { const d = Math.atan2(Math.sin(ang - p.yaw), Math.cos(ang - p.yaw)); p.yaw += d * Math.min(1, dt * 9); }
+  // Reaction to the player standing in the way or holding a weapon. Returns true when the pedestrian stays still.
+  _react(p, pl, armed, dt) {
+    const dx = pl.pos.x - p.x, dz = pl.pos.z - p.z, d = Math.hypot(dx, dz), to = Math.atan2(dx, dz);
+    const level = Math.abs(pl.pos.y - p.y) < 2.5;
+    if (p.flee > 0) { p.surrender = false; p.wait = 0; p.detour = 0; return false; }
+    if (!armed || d > 17 || !level) { if (p.surrender) p.turn = 1; p.surrender = false; p.react = null; }
+    else if (!p.react && d < 13) {
+      const aim = Math.atan2(-dx, -dz) - pl.yaw, front = Math.abs(Math.atan2(Math.sin(aim), Math.cos(aim))) < 0.6;
+      if (front || d < 4) p.react = this.rnd() < 0.5 ? 'hands' : 'run';
+    }
+    if (p.react === 'run' && armed) { p.flee = 5; p.hd = to + Math.PI; return false; }
+    if (p.react === 'hands') { p.surrender = true; p.speed = 0; p.wait = 0; p.detour = 0; this._face(p, to, dt); return true; }
+    if (p.detour > 0) { p.detour -= dt; if (p.detour <= 0) p.hd = p.resume; return false; }
+    if (p.wait > 0) {
+      p.wait -= dt; p.speed = 0; this._face(p, to, dt);
+      if (p.wait <= 0 && d < 2.4) {           // still in the way: walk around, or turn back
+        const free = [1.35, -1.35].map((s) => to + s).filter((h) => this.world.walkable(p.x + Math.sin(h) * 1.6, p.z + Math.cos(h) * 1.6));
+        if (free.length && this.rnd() < 0.65) { p.resume = p.hd; p.hd = free[Math.floor(this.rnd() * free.length)]; p.detour = 1.3; }
+        else { p.hd = to + Math.PI; p.detour = 1.5; p.resume = p.hd; }
+        p.turn = 4;
+      }
+      return p.wait > 0;
+    }
+    if (level && d < 1.6 && p.idle <= 0 && Math.cos(to - p.hd) > 0.55) { p.wait = 0.8 + this.rnd() * 1.2; p.speed = 0; return true; }
+    return false;
+  }
+  update(dt, cx, cz, threats, pl, armed) {
     const W = this.world, L = this.list;
+    if (pl && (pl.mode !== 'normal' || pl.dead)) pl = null;
     for (let i = L.length - 1; i >= 0; i--) {
       const p = L[i];
       if ((p.x - cx) ** 2 + (p.z - cz) ** 2 > 150 * 150 || p.lost > 4) { this._drop(p); L.splice(i, 1); continue; }
       if (p.fly) { this._fly(p, dt); if (p.life <= 0) { this._drop(p); L.splice(i, 1); } continue; }
+      if (pl) {
+        this._collide(p, pl);
+        if (this._react(p, pl, armed, dt)) { this._pose(p); continue; }
+      } else { p.surrender = false; p.wait = 0; }
       let hx = 0, hz = 0, scared = false;
       for (const t of threats) { const dx = p.x - t[0], dz = p.z - t[1]; if (dx * dx + dz * dz < 100) { scared = true; hx = dx; hz = dz; break; } }   // fast vehicle close by: run away
       if (p.flee > 0) { p.flee -= dt; if (!scared) { scared = true; hx = Math.sin(p.hd); hz = Math.cos(p.hd); } }
@@ -1613,7 +1659,7 @@ class Pedestrians {
         if (p.idle > 0) { p.idle -= dt; p.speed += (0 - p.speed) * Math.min(1, dt * 6); }
         else {
           p.speed += (1.4 - p.speed) * Math.min(1, dt * 3);
-          if (p.turn <= 0) { p.turn = 2 + this.rnd() * 6; if (this.rnd() < 0.25) p.idle = 1 + this.rnd() * 3; else p.hd += (this.rnd() - 0.5) * 1.4; }
+          if (p.turn <= 0 && !(p.detour > 0)) { p.turn = 2 + this.rnd() * 6; if (this.rnd() < 0.25) p.idle = 1 + this.rnd() * 3; else p.hd += (this.rnd() - 0.5) * 1.4; }
         }
       }
       if (p.speed > 0.05) {
@@ -1631,31 +1677,93 @@ class Pedestrians {
       this._pose(p);
     }
   }
-  // hit by a vehicle: the pedestrian is thrown in the direction of travel, tumbles, lies on the ground and disappears
-  hit(p, vx, vz, speed) {
+  // Hit by a vehicle, a bullet or an explosion. Two styles, picked at random:
+  //  'joint' - a light ragdoll: the body flies and its arms, legs and head swing on their joints
+  //  'lego'  - the figure comes apart and every piece flies on its own
+  hit(p, vx, vz, speed, style) {
     if (p.fly) return;
-    const r = this.rnd; p.fly = true; p.life = 5; p.speed = 0; p.fvx = vx * 1.05 + (r() - 0.5) * 2; p.fvz = vz * 1.05 + (r() - 0.5) * 2; p.vy = 4 + Math.min(speed, 30) * 0.3;
-    p.tx = 0; p.tz = 0; p.spx = (r() < 0.5 ? -1 : 1) * (6 + r() * 5); p.spz = (r() - 0.5) * 6; p.phase = 0;
+    const r = this.rnd, lift = 1.5 + Math.min(speed, 30) * 0.33;
+    p.fly = true; p.life = 5; p.speed = 0; p.surrender = false; p.style = style || (r() < 0.5 ? 'joint' : 'lego');
+    const sy = Math.sin(p.yaw), cy = Math.cos(p.yaw), at = (x, y, z) => new BABYLON.Vector3(p.x + x * cy + z * sy, p.y + y, p.z - x * sy + z * cy);
+    if (p.style === 'joint') {
+      const h = 1 / 60;
+      p.right = new BABYLON.Vector3(cy, 0, -sy); p.acc = 0;
+      p.pts = PED_POINTS.map(([x, y]) => {
+        const pos = at(x, y, 0), up = y - 0.86, v = new BABYLON.Vector3(vx * (1 + up * 0.25) + (r() - 0.5) * 3, lift + (r() - 0.5) * 2, vz * (1 + up * 0.25) + (r() - 0.5) * 3);
+        return { pos, prev: pos.subtract(v.scale(h)) };
+      });
+    } else {
+      p.bits = this.names.map((k) => {
+        const c = PED_CENTER[k], pos = at(c[0], PED_PIVOT[k] + c[1], c[2]), ox = pos.x - p.x, oz = pos.z - p.z;
+        return { k, pos, q: BABYLON.Quaternion.RotationYawPitchRoll(p.yaw, 0, 0),
+          v: new BABYLON.Vector3(vx + ox * 9 + (r() - 0.5) * 7, lift + (PED_PIVOT[k] + c[1] - 0.8) * 3 + r() * 3, vz + oz * 9 + (r() - 0.5) * 7),
+          w: new BABYLON.Vector3((r() - 0.5) * 16, (r() - 0.5) * 16, (r() - 0.5) * 16) };
+      });
+    }
+    for (const k of this.names) if (!p.parts[k].rotationQuaternion) p.parts[k].rotationQuaternion = BABYLON.Quaternion.RotationYawPitchRoll(p.yaw, 0, 0);
+  }
+  _floor(x, z, y) { const g = this.world.groundAt(x, z, y + 1.5); return isNaN(g) ? -1.6 : g; }
+  // places a part so that the local point `a` of its mesh sits at `at`, with the given axes
+  _place(part, at, x, y, z, a) {
+    BABYLON.Matrix.FromXYZAxesToRef(x, y, z, this._M || (this._M = new BABYLON.Matrix()));
+    BABYLON.Quaternion.FromRotationMatrixToRef(this._M, part.rotationQuaternion);
+    part.position.set(at.x - x.x * a[0] - y.x * a[1] - z.x * a[2], at.y - x.y * a[0] - y.y * a[1] - z.y * a[2], at.z - x.z * a[0] - y.z * a[1] - z.z * a[2]);
   }
   _fly(p, dt) {
-    const W = this.world; p.life -= dt; p.vy -= 22 * dt;
-    p.x += p.fvx * dt; p.z += p.fvz * dt; p.y += p.vy * dt;
-    const q = { x: p.x, z: p.z, y: p.y + 0.8 }; W.pushOutOfBuildings(q, 0.3, q.y);
-    if (q.x !== p.x || q.z !== p.z) { p.x = q.x; p.z = q.z; p.fvx *= -0.2; p.fvz *= -0.2; }
-    const g = W.groundAt(p.x, p.z, p.y + 2), gy = isNaN(g) ? -1.6 : g;
-    let down = false;
-    if (p.y <= gy) { p.y = gy; down = true; if (p.vy < -2) p.vy = -p.vy * 0.25; else p.vy = 0; const f = Math.exp(-3.5 * dt); p.fvx *= f; p.fvz *= f; }
-    if (down && Math.abs(p.vy) < 1) { p.tx += (Math.round((p.tx - Math.PI / 2) / Math.PI) * Math.PI + Math.PI / 2 - p.tx) * Math.min(1, dt * 7); p.tz *= Math.max(0, 1 - dt * 7); }
-    else { p.tx += p.spx * dt; p.tz += p.spz * dt; }
-    BABYLON.Matrix.RotationYawPitchRollToRef(p.yaw, p.tx, p.tz, this._M || (this._M = new BABYLON.Matrix()));
-    const P = p.parts, cy = p.y + (down ? 0.3 : 0.85), o = this._o || (this._o = new BABYLON.Vector3());
-    for (const k of this.names) {
-      BABYLON.Vector3.TransformCoordinatesFromFloatsToRef(0, PED_PIVOT[k] - 0.85, 0, this._M, o);
-      P[k].position.set(p.x + o.x, cy + o.y, p.z + o.z); P[k].rotation.set(p.tx, p.yaw, p.tz);
+    p.life -= dt;
+    if (p.style === 'lego') return this._flyLego(p, dt);
+    const P = p.pts, h = 1 / 60, gy = this._floor(P[0].pos.x, P[0].pos.z, P[0].pos.y);
+    p.acc = Math.min(p.acc + dt, 4 * h);
+    while (p.acc >= h) {
+      p.acc -= h;
+      for (const n of P) {
+        const x = n.pos.x, y = n.pos.y, z = n.pos.z;
+        n.pos.set(x + (x - n.prev.x) * 0.995, y + (y - n.prev.y) * 0.995 - 22 * h * h, z + (z - n.prev.z) * 0.995);
+        n.prev.set(x, y, z);
+      }
+      for (let it = 0; it < 4; it++) {
+        for (const [a, b, len, minOnly] of PED_LINKS) {
+          const A = P[a].pos, B = P[b].pos, dx = B.x - A.x, dy = B.y - A.y, dz = B.z - A.z, d = Math.hypot(dx, dy, dz) || 1e-4;
+          if (minOnly && d >= len) continue;
+          const k = (d - len) / d * 0.5;
+          A.x += dx * k; A.y += dy * k; A.z += dz * k; B.x -= dx * k; B.y -= dy * k; B.z -= dz * k;
+        }
+        for (const n of P) if (n.pos.y < gy + 0.08) { n.pos.y = gy + 0.08; n.prev.x += (n.pos.x - n.prev.x) * 0.12; n.prev.z += (n.pos.z - n.prev.z) * 0.12; }
+      }
     }
+    const hips = P[0].pos, q = { x: hips.x, z: hips.z, y: hips.y }; this.world.pushOutOfBuildings(q, 0.3, q.y);
+    if (q.x !== hips.x || q.z !== hips.z) { const dx = q.x - hips.x, dz = q.z - hips.z; for (const n of P) { n.pos.x += dx; n.pos.z += dz; n.prev.x = n.pos.x; n.prev.z = n.pos.z; } }
+    p.x = hips.x; p.y = hips.y; p.z = hips.z;
+    const V = BABYLON.Vector3, up = P[1].pos.subtract(P[0].pos).normalize();
+    const ortho = (ref, u) => { const v = ref.subtract(u.scale(V.Dot(ref, u))); if (v.lengthSquared() < 1e-4) return ortho(new V(u.y, u.z, u.x), u); return v.normalize(); };
+    const right = ortho(p.right, up); p.right.copyFrom(right);
+    const set = (k, at, u, anchor) => { const x = ortho(right, u); this._place(p.parts[k], at, x, u, V.Cross(x, u), anchor); };
+    const neck = P[1].pos;
+    set('body', hips, up, [0, 0.86, 0]);
+    const hu = P[2].pos.subtract(neck).normalize(); set('head', neck, hu, [0, 1.32, 0]); set('hair', neck, hu, [0, 1.32, 0]);
+    for (const [k, s, i] of [['armL', -1, 3], ['armR', 1, 4]]) { const sh = neck.add(right.scale(0.25 * s)).subtract(up.scale(0.04)); set(k, sh, sh.subtract(P[i].pos).normalize(), [0.25 * s, -0.04, 0]); }
+    for (const [k, s, i] of [['legL', -1, 5], ['legR', 1, 6]]) { const hp = hips.add(right.scale(0.095 * s)); set(k, hp, hp.subtract(P[i].pos).normalize(), [0.095 * s, 0, 0]); }
+  }
+  _flyLego(p, dt) {
+    const o = new BABYLON.Vector3();
+    for (const b of p.bits) {
+      b.v.y -= 22 * dt; b.pos.addInPlace(b.v.scale(dt));
+      const q = { x: b.pos.x, z: b.pos.z, y: b.pos.y }; this.world.pushOutOfBuildings(q, 0.12, q.y);
+      if (q.x !== b.pos.x) { b.v.x *= -0.4; b.pos.x = q.x; } if (q.z !== b.pos.z) { b.v.z *= -0.4; b.pos.z = q.z; }
+      const floor = this._floor(b.pos.x, b.pos.z, b.pos.y) + 0.1;
+      if (b.pos.y < floor) {
+        b.pos.y = floor; b.v.y = b.v.y < -2.5 ? -b.v.y * 0.35 : 0;
+        const f = Math.exp(-4 * dt); b.v.x *= f; b.v.z *= f; b.w.scaleInPlace(Math.exp(-6 * dt));
+      }
+      b.q = BABYLON.Quaternion.RotationYawPitchRoll(b.w.y * dt, b.w.x * dt, b.w.z * dt).multiply(b.q);
+      const m = this._M || (this._M = new BABYLON.Matrix()), c = PED_CENTER[b.k], part = p.parts[b.k];
+      b.q.toRotationMatrix(m); BABYLON.Vector3.TransformCoordinatesFromFloatsToRef(c[0], c[1], c[2], m, o);
+      part.rotationQuaternion.copyFrom(b.q); part.position.set(b.pos.x - o.x, b.pos.y - o.y, b.pos.z - o.z);
+    }
+    p.x = p.bits[0].pos.x; p.y = p.bits[0].pos.y; p.z = p.bits[0].pos.z;
   }
   _pose(p) {
-    const sw = Math.sin(p.phase) * Math.min(0.75, p.speed * 0.4), P = p.parts, panic = p.flee > 0;
+    const sw = Math.sin(p.phase) * Math.min(0.75, p.speed * 0.4), P = p.parts, panic = p.flee > 0 || p.surrender;
     for (const k of this.names) { P[k].position.set(p.x, p.y + PED_PIVOT[k], p.z); P[k].rotation.set(0, p.yaw, 0); }
     P.legL.rotation.x = sw; P.legR.rotation.x = -sw;
     P.armL.rotation.x = panic ? -2.7 + sw * 0.5 : -sw * 0.8; P.armR.rotation.x = panic ? -2.7 - sw * 0.5 : sw * 0.8;    // hands up when scared
@@ -1790,7 +1898,7 @@ class VehicleSystem {
       if (this.peds.count < this.maxPeds) { const a = this.rnd() * 6.283, r = 25 + this.rnd() * 85, x = pl.pos.x + Math.cos(a) * r, z = pl.pos.z + Math.sin(a) * r; if (W.walkable(x, z)) this.peds.spawn(x, z); }
     }
     const threats = []; for (const v of this.vehicles) if (v.kind !== 'heli' && v.speed > 4 && Math.abs(v.x - pl.pos.x) < 160) threats.push([v.x, v.z, v.speed]);
-    this.peds.update(dt, pl.pos.x, pl.pos.z, threats);
+    this.peds.update(dt, pl.pos.x, pl.pos.z, threats, c ? null : pl, this.armed);
     this._prompt(paused, dt);
   }
   _circles(v) {
@@ -2006,13 +2114,38 @@ function rayBox(o, d, x0, y0, z0, x1, y1, z1) {
   }
   return t0;
 }
+// Square beam between two points (used for the arms of the first-person view).
+function beam(g, a, b, r, c) {
+  const d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]], l = Math.hypot(...d) || 1; d[0] /= l; d[1] /= l; d[2] /= l;
+  let sx = d[2], sz = -d[0]; const sl = Math.hypot(sx, sz) || 1; sx /= sl; sz /= sl;
+  const u = [d[1] * sz, d[2] * sx - d[0] * sz, -d[1] * sx];
+  const q = (p, i, j) => [p[0] + sx * r * i + u[0] * r * j, p[1] + u[1] * r * j, p[2] + sz * r * i + u[2] * r * j];
+  const k = [[-1, -1], [1, -1], [1, 1], [-1, 1]], m = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2];
+  for (let n = 0; n < 4; n++) { const [i, j] = k[n], [i2, j2] = k[(n + 1) % 4]; g.quad([...q(a, i, j), ...q(a, i2, j2), ...q(b, i2, j2), ...q(b, i, j)], m[0], m[1], m[2], shade(c, 0.82 + 0.06 * n)); }
+  for (const p of [a, b]) g.quad([...q(p, -1, -1), ...q(p, 1, -1), ...q(p, 1, 1), ...q(p, -1, 1)], m[0], m[1], m[2], c);
+}
+// right hand (with sleeve) and optional left hand holding the weapon
+function addHands(g, right, left) {
+  const skin = rgb('#c68e5f'), sleeve = rgb('#4b5864');
+  beam(g, [right[0], right[1] - 0.01, right[2] - 0.01], [right[0] + 0.01, right[1] + 0.02, right[2] + 0.05], 0.034, skin);
+  beam(g, [right[0] + 0.01, right[1] - 0.02, right[2] - 0.02], [right[0] + 0.08, right[1] - 0.1, right[2] - 0.2], 0.035, skin);
+  beam(g, [right[0] + 0.08, right[1] - 0.1, right[2] - 0.2], [right[0] + 0.17, right[1] - 0.2, right[2] - 0.38], 0.048, sleeve);
+  if (!left) return;
+  beam(g, [left[0] - 0.01, left[1] - 0.02, left[2] - 0.04], [left[0] + 0.005, left[1], left[2] + 0.05], 0.036, skin);
+  beam(g, [left[0] - 0.02, left[1] - 0.03, left[2] - 0.02], [left[0] - 0.15, left[1] - 0.12, left[2] - 0.14], 0.035, skin);
+  beam(g, [left[0] - 0.15, left[1] - 0.12, left[2] - 0.14], [left[0] - 0.34, left[1] - 0.24, left[2] - 0.3], 0.048, sleeve);
+}
 class WeaponSystem {
   constructor(scene, world, mats, player, rig, vs) {
     this.scene = scene; this.world = world; this.player = player; this.rig = rig; this.vs = vs;
     this.cur = null; this.trigger = false; this.held = false; this.cool = 0; this.reloadT = 0; this.shotT = 9; this.grenades = [];
     this.ammo = { rifle: WEAPONS.rifle.mag, shotgun: WEAPONS.shotgun.mag };
-    this.mesh = { rifle: this._rifle(), shotgun: this._shotgun(), grenade: this._grenade() };
-    this.meshes = {}; for (const k in this.mesh) { const m = this.mesh[k].toMesh('gun_' + k, scene, mats.flat, false); m.unfreezeWorldMatrix(); m.alwaysSelectAsActiveMesh = true; m.isPickable = false; m.setEnabled(false); this.meshes[k] = m; }
+    const geo = { rifle: this._rifle(), shotgun: this._shotgun(), grenade: this._grenade() };
+    addHands(geo.rifle, [0, -0.07, -0.07], [0, -0.02, 0.3]); addHands(geo.shotgun, [0, -0.06, -0.07], [0, -0.035, 0.36]); addHands(geo.grenade, [0.01, -0.09, -0.02], null);
+    const make = (name, g) => { const m = g.toMesh(name, scene, mats.flat, false); m.unfreezeWorldMatrix(); m.alwaysSelectAsActiveMesh = true; m.isPickable = false; m.setEnabled(false); return m; };
+    this.meshes = {};
+    for (const k in geo) { const m = make('gun_' + k, geo[k]); m.parent = rig.cam; m.renderingGroupId = 1; m.scaling.setAll(k === 'grenade' ? 0.6 : 0.68); this.meshes[k] = m; }     // group 1: never clipped by walls
+    this.nadeMesh = make('nade_src', this._grenade()); this.time = 0;
     this.ui = document.getElementById('weapon'); this.cross = document.getElementById('cross');
   }
   _rifle() {                   // AK-style: wooden stock and handguard, curved magazine
@@ -2040,11 +2173,12 @@ class WeaponSystem {
   select(name) { if (this.cur === name) return; this.cur = name; this.reloadT = 0; this.cool = Math.max(this.cool, 0.25); }
   reload() { const W = WEAPONS[this.cur]; if (W && W.mag && this.ammo[this.cur] < W.mag && this.reloadT <= 0) this.reloadT = W.reload; }
   get usable() { const pl = this.player; return !!this.cur && !this.vs.cur && !pl.dead && pl.mode === 'normal' && this.vs.started; }
-  aimDir() { const c = this.rig.cam.position, t = this.rig.target; return t.subtract(c).normalize(); }
+  aimDir() { return this.rig.dir(); }
+  eye() { const p = this.player.pos; return new BABYLON.Vector3(p.x, p.y + 1.42, p.z); }
   update(dt, paused) {
     if (paused) this.trigger = false;
     else {
-      this.cool -= dt; this.shotT += dt;
+      this.cool -= dt; this.shotT += dt; this.time += dt;
       if (this.reloadT > 0) { this.reloadT -= dt; if (this.reloadT <= 0) this.ammo[this.cur] = WEAPONS[this.cur].mag; }
       if (this.usable && this.trigger && this.cool <= 0 && this.reloadT <= 0) {
         const W = WEAPONS[this.cur];
@@ -2056,16 +2190,17 @@ class WeaponSystem {
     this._pose(); this._hud();
   }
   _pose() {
-    const show = this.usable, pl = this.player;
-    for (const k in this.meshes) this.meshes[k].setEnabled(show && k === this.cur);
-    this.cross.style.display = show ? 'block' : 'none';
+    const show = this.usable, pl = this.player, e = this.rig.fp || 0, visible = show && e > 0.35;
+    for (const k in this.meshes) this.meshes[k].setEnabled(visible && k === this.cur);
+    this.cross.style.display = visible ? 'block' : 'none';
     if (!show) return;
-    const d = this.aimDir(), yaw = Math.atan2(d.x, d.z);
-    if (this.shotT < 1.2 || pl.speed < 0.1) { pl.yaw = yaw; pl.root.rotation.y = yaw; }
-    const fx = Math.sin(pl.yaw), fz = Math.cos(pl.yaw), m = this.meshes[this.cur];
-    const up = this.shotT < 1.2 ? 1.05 : 0.82;                // raised while shooting, at the hip otherwise
-    m.position.set(pl.pos.x + fz * 0.24 + fx * 0.2, pl.pos.y + up, pl.pos.z - fx * 0.24 + fz * 0.2);
-    m.rotation.set(this.shotT < 1.2 ? -Math.asin(clamp(d.y, -0.9, 0.9)) : 0.15, pl.yaw, 0);
+    const d = this.aimDir();
+    pl.yaw = Math.atan2(d.x, d.z); pl.root.rotation.y = pl.yaw;
+    const m = this.meshes[this.cur], nade = this.cur === 'grenade';
+    const kick = Math.max(0, 1 - this.shotT / 0.16), down = this.reloadT > 0 ? Math.min(1, this.reloadT * 4, (WEAPONS[this.cur].reload - this.reloadT) * 4) : 0;
+    const bob = pl.speed > 0.5 && pl.grounded ? Math.sin(this.time * (pl.speed > 5 ? 13 : 9)) : 0, thrown = nade && this.cool > 0.45 ? 1 : 0;
+    m.position.set((nade ? 0.27 : 0.215) + bob * 0.007, -0.2 - down * 0.14 - (1 - e) * 0.45 - thrown * 0.5 + Math.abs(bob) * 0.008, (nade ? 0.68 : 0.62) - (nade ? 0 : kick * 0.07));
+    m.rotation.set(-(nade ? 0 : kick * 0.09) + down * 0.6, -0.045, down * 0.35);
   }
   _hud() {
     const W = WEAPONS[this.cur];
@@ -2078,10 +2213,9 @@ class WeaponSystem {
     if (this.cur === 'grenade') return this.throwGrenade(d);
     if (this.ammo[this.cur] <= 0) return this.reload();
     this.ammo[this.cur]--;
-    const c = this.rig.cam.position, along = (pl.pos.x - c.x) * d.x + (pl.pos.y + 1 - c.y) * d.y + (pl.pos.z - c.z) * d.z;
-    const o = c.add(d.scale(Math.max(0, along + 0.5)));        // start the ray beside the player, not behind him
-    const mx = pl.pos.x + Math.sin(pl.yaw) * 0.85, my = pl.pos.y + 1.1, mz = pl.pos.z + Math.cos(pl.yaw) * 0.85;
-    this.vs._puff(mx, my, mz, 0.18, this.vs._mat('flash', '#ffe08a', 0.9), 0.06, 8);
+    const o = this.eye(), hx = Math.sin(pl.yaw), hz = Math.cos(pl.yaw);
+    const mx = o.x + d.x * 1.05 + hz * 0.17, my = o.y + d.y * 1.05 - 0.13, mz = o.z + d.z * 1.05 - hx * 0.17;      // muzzle, lower right of the view
+    this.vs._puff(mx, my, mz, 0.09, this.vs._mat('flash', '#ffe08a', 0.9), 0.05, 8);
     const hitPeds = new Set(), rnd = this.vs.rnd;
     for (let i = 0; i < W.pellets; i++) {
       const dir = new BABYLON.Vector3(d.x + (rnd() - 0.5) * 2 * W.spread, d.y + (rnd() - 0.5) * 2 * W.spread, d.z + (rnd() - 0.5) * 2 * W.spread).normalize();
@@ -2128,7 +2262,7 @@ class WeaponSystem {
     return r;
   }
   throwGrenade(d) {
-    const pl = this.player, m = this.meshes.grenade.clone('nade');
+    const pl = this.player, m = this.nadeMesh.clone('nade');
     m.setEnabled(true); m.parent = null; m.scaling.set(1.4, 1.4, 1.4);
     const g = { m, x: pl.pos.x + Math.sin(pl.yaw) * 0.5, y: pl.pos.y + 1.4, z: pl.pos.z + Math.cos(pl.yaw) * 0.5, vx: d.x * 19 + pl.vx, vy: d.y * 19 + 5, vz: d.z * 19 + pl.vz, t: WEAPONS.grenade.fuse };
     m.position.set(g.x, g.y, g.z); this.grenades.push(g);
@@ -2182,17 +2316,35 @@ class CameraRig {
   }
   setArmed(a) {
     if (a === !!this.armed) return;
-    this.armed = a; this.cam.upperBetaLimit = a ? 1.75 : 1.5; this.cam.beta = Math.min(this.cam.beta, this.cam.upperBetaLimit);
-    if (!this.veh) this.cam.radius = a ? 3.8 : CFG.camera.radius;
+    this.armed = a;
+    if (a) { if (!this.fp) this.rad3 = this.cam.radius; this.cam.lowerRadiusLimit = 0.05; this.cam.upperBetaLimit = 2.7; }
   }
-  setVehicle(v) { this.veh = v; this.cam.radius = v ? v.spec.cam : CFG.camera.radius; }
-  follow(p, dt) {
+  // direction the camera looks at (independent of the camera position, which is only refreshed on render)
+  dir() { const a = this.cam.alpha, b = this.cam.beta; return new BABYLON.Vector3(-Math.cos(a) * Math.sin(b), -Math.cos(b), -Math.sin(a) * Math.sin(b)); }
+  setVehicle(v) {
+    this.veh = v;
+    if (v) { this.armed = false; this.fp = 0; this.cam.upperBetaLimit = 1.5; this.cam.minZ = 0.3; }
+    this.cam.lowerRadiusLimit = CFG.camera.minRadius; this.cam.radius = v ? v.spec.cam : CFG.camera.radius;
+  }
+  follow(p, dt, instant) {
     const v = this.veh;
     if (!v) {
-      if (this.armed) {      // over the right shoulder, so the crosshair is free
-        const fx = -Math.cos(this.cam.alpha), fz = -Math.sin(this.cam.alpha);
-        this.target.set(p.x + fz * 0.8, p.y + 1.45, p.z - fx * 0.8);
-      } else this.target.set(p.x, p.y + CFG.camera.targetHeight, p.z);
+      const C = CFG.camera, step = (dt || 0.016) / 0.28;                 // short glide between third and first person
+      const was = this.fp || 0;
+      this.fp = instant ? 0 : clamp(was + (this.armed ? step : -step), 0, 1);
+      const e = this.fp * this.fp * (3 - 2 * this.fp);
+      this.target.set(p.x, p.y + C.targetHeight, p.z);
+      if (this.fp > 0) {
+        const eye = new BABYLON.Vector3(p.x, p.y + 1.42, p.z).add(this.dir().scale(0.1));
+        BABYLON.Vector3.LerpToRef(this.target, eye, e, this.target);
+        this.cam.radius = (this.rad3 || C.radius) * (1 - e) + 0.1 * e;
+      } else if (was > 0) this.cam.radius = this.rad3 || C.radius;
+      if (!this.armed) {               // back to the third person limits, easing the view down if we were looking up
+        if (this.cam.beta > 1.5) this.cam.beta += (1.45 - this.cam.beta) * Math.min(1, (dt || 0.016) * 12);
+        if (this.cam.beta <= 1.5) this.cam.upperBetaLimit = 1.5;
+        if (this.fp === 0) this.cam.lowerRadiusLimit = C.minRadius;
+      }
+      this.cam.minZ = this.fp > 0.5 ? 0.06 : 0.3;
       return;
     }
     this.target.set(v.x, v.y + v.spec.camH + 0.9, v.z);
@@ -2472,10 +2624,12 @@ async function main() {
       input.jump = !!keys.Space;
       if (!vs.cur) player.update(dt, input, rig.cam.alpha);
       }
+      vs.armed = weapons.usable;
       vs.update(dt, keys, pause.paused);
       rig.setArmed(weapons.usable);
     }
-    rig.follow(player.pos, dt);
+    rig.follow(player.pos, dt, player.mode !== 'normal' && !rig.armed);
+    if (ready && !vs.cur) { const show = !(rig.fp > 0.5); player.root.setEnabled(show); player.blob.setEnabled(show && player.mode === 'normal'); }
     if (ready) weapons.update(dt, pause.paused);
     ui.update(dt, engine, player, mgr, rig.cam.alpha, drawCalls);
   };
