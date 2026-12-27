@@ -87,7 +87,7 @@ body.cine #clock{font-size:30px;top:18px}
 <div id="fade"></div>
 <div id="lapse">Un día en el calabozo…</div>
 <div id="msg"></div>
-<div id="hint">Esc · pausa · v10</div>
+<div id="hint">Esc · pausa · v11</div>
 <div id="pause">
   <div id="pausePanel" role="dialog" aria-label="Menú de pausa">
     <h2>PAUSA</h2>
@@ -118,7 +118,7 @@ body.cine #clock{font-size:30px;top:18px}
     <button id="resume" type="button">Continuar</button>
   </div>
 </div>
-<div id="loading"><h1>GTOP</h1><div style="opacity:.7">versión 10 · policía</div><div id="loadingText">Cargando…</div><div id="bar"><div></div></div><div id="error"></div></div>
+<div id="loading"><h1>GTOP</h1><div style="opacity:.7">versión 11 · muerte</div><div id="loadingText">Cargando…</div><div id="bar"><div></div></div><div id="error"></div></div>
 
 <script>
 (() => {
@@ -1525,7 +1525,7 @@ class Player {
     if (this.vehicle && this.ejectHook) this.ejectHook();
     this.hp = 0;
     if (this.onDeath && this.onDeath(reason)) { this.startRagdoll(reason || 'dead', 0, 0, 0); return; }     // arrested instead
-    this.dead = true; this.respawnIn = 3.5; this.startRagdoll(reason || 'dead', 0, 0, 0); document.getElementById('death').classList.add('on');
+    this.dead = true; this.respawnIn = Infinity; this.startRagdoll(reason || 'dead', 0, 0, 0); document.getElementById('death').classList.add('on');
   }
   startRagdoll(reason, ix, iy, iz) {
     if (this.mode === 'ragdoll') { if (this.ragdoll) this.ragdoll.impulse(ix, iy, iz); return; }
@@ -3140,10 +3140,13 @@ class PoliceSystem {
   }
 
   // ---- arrest and the day in the cells ----
-  _death() {                                    // dying while wanted means waking up after a day in custody
+  _death() {                                    // dying inside the search zone means waking up after a day in custody
     if (!this.stars || this.busy) return false;
+    const p = this.player.pos, Z = this.zone;
+    if (Math.hypot(p.x - Z.x, p.z - Z.z) >= Z.r) return false;          // outside: an ordinary death
     this.bust(true); return true;
   }
+  dismiss() { this._clear(); this._hud(); }
   bust(fallen) {
     if (this.busy) return;
     const pl = this.player, vs = this.vs;
@@ -3547,8 +3550,25 @@ async function main() {
 
   // Wait for the sectors around the spawn before letting the player move
   let ready = false, lastLoadPct = 0;
+  // ordinary death: slow motion with the message, fade to black, wake up at the last safe place
+  let deathT = 0, waking = 0;
+  const fade = document.getElementById('fade');
+  const deathScene = (dt) => {
+    if (police.busy) { deathT = waking = 0; return 1; }
+    if (waking) {                               // still black until the city around is built
+      waking += dt;
+      if (waking > 0.5 && (mgr.allBuiltAround(player.pos.x, player.pos.z, CFG.buildRadius) || waking > 8)) { waking = 0; fade.classList.remove('on'); }
+      return 1;
+    }
+    if (!player.dead) { deathT = 0; return 1; }
+    deathT += dt;
+    if (deathT >= 3) fade.classList.add('on');
+    if (deathT >= 4.1) { deathT = 0; waking = 0.001; police.dismiss(); rig.setVehicle(null); player.respawn(); mgr.lastSX = -999; return 1; }
+    return 1 - 0.75 * Math.min(1, deathT / 0.35);
+  };
   const tick = () => {
     const dt = Math.min(engine.getDeltaTime() / 1000, 0.05);
+    const sdt = ready && !pause.paused ? dt * deathScene(dt) : dt;       // game time: slower while dying
     mgr.update(player.pos.x, player.pos.z, player.vx || 0, player.vz || 0, dt);
     mgr.pump(CFG.frameBudgetMs);
     if (!ready) {
@@ -3567,20 +3587,20 @@ async function main() {
       input.right = (keys.KeyD || keys.ArrowRight ? 1 : 0) - (keys.KeyA || keys.ArrowLeft ? 1 : 0);
       input.run = !!(keys.ShiftLeft || keys.ShiftRight);
       input.jump = !!keys.Space;
-      if (!vs.cur) player.update(dt, input, rig.cam.alpha);
+      if (!vs.cur) player.update(sdt, input, rig.cam.alpha);
       }
       vs.armed = weapons.usable;
-      vs.update(dt, keys, pause.paused);
-      police.update(dt, pause.paused);
+      vs.update(sdt, keys, pause.paused);
+      police.update(sdt, pause.paused);
       rig.setArmed(weapons.usable);
     }
     rig.follow(player.pos, dt, player.mode !== 'normal' && !rig.armed);
     if (ready && !vs.cur) { const show = !(rig.fp > 0.5); player.root.setEnabled(show); player.blob.setEnabled(show && player.mode === 'normal'); }
-    if (ready) weapons.update(dt, pause.paused);
+    if (ready) weapons.update(sdt, pause.paused);
     sky2.update(dt, pause.paused, scene.activeCamera, vs.vehicles);
     shadows.update(dt, player.pos.x, player.pos.z, sky2.sunDir, sky2.hour);
     vs.blobs();
-    water.update(dt, pause.paused, scene.activeCamera, sky2);
+    water.update(sdt, pause.paused, scene.activeCamera, sky2);
     ui.update(dt, engine, player, mgr, rig.cam.alpha, drawCalls);
   };
   function countAround(w, x, z, R) {
